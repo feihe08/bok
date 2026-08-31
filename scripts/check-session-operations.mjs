@@ -5,7 +5,10 @@ fakeBrowser.reset();
 globalThis.browser = fakeBrowser;
 globalThis.chrome = fakeBrowser;
 
-const { createItemsSession } = await import('../libs/saved-pages/session-items.ts');
+const {
+  createItemsSession,
+  DEFAULT_SAVED_SESSION_STATE,
+} = await import('../libs/saved-pages/session-items.ts');
 const { isSavedPageCommand } = await import('../libs/saved-pages/messages.ts');
 const {
   getSessions,
@@ -13,6 +16,7 @@ const {
 } = await import('../libs/saved-pages/persistence.ts');
 const {
   appendTabsToGroup,
+  convertSessionToBrowserGroup,
   deduplicateGroup,
   getSavedSession,
   getUnarchivedSavedGroupTargets,
@@ -74,6 +78,7 @@ for (const command of [
   { type: 'bok/open-session', sessionId: 's', destination: 'current-window' },
   { type: 'bok/open-session', sessionId: 's', destination: 'new-window' },
   { type: 'bok/remove-session', sessionId: 's' },
+  { type: 'bok/convert-session-to-group', sessionId: 's' },
   { type: 'bok/rename-session', sessionId: 's', title: '' },
   { type: 'bok/set-session-pinned', sessionId: 's', pinned: true },
   { type: 'bok/set-session-archived', sessionId: 's', archived: false },
@@ -114,6 +119,9 @@ assert.equal(
   false,
 );
 for (const command of [
+  { type: 'bok/convert-session-to-group' },
+  { type: 'bok/convert-session-to-group', sessionId: 1 },
+  { type: 'bok/convert-session-to-group', sessionId: null },
   {
     type: 'bok/move-tab',
     sessionId: 's',
@@ -152,6 +160,118 @@ for (const command of [
 ]) {
   assert.equal(isSavedPageCommand(command), false, JSON.stringify(command));
 }
+
+const conversionTabs = [
+  {
+    ...tab('convert-first', 'https://convert.example/shared'),
+    title: 'First saved title',
+    favIconUrl: 'https://convert.example/favicon.ico',
+    createdAt: 40,
+    updatedAt: 80,
+    tags: ['reference', 'project'],
+    directory: ['Work', 'Research'],
+    taskStatus: 'done',
+    taskCompletedAt: 90,
+  },
+  { ...tab('convert-second', 'https://convert.example/shared'), taskStatus: 'doing' },
+];
+for (const state of [
+  { locked: true, pinned: true, restoredAt: 70 },
+  { locked: true, archivedAt: 95, restoredAt: 70, taskStatus: 'done', taskCompletedAt: 90 },
+  { taskStatus: 'todo' },
+  { taskStatus: 'doing' },
+]) {
+  await writeSessions([
+    session('before-convert', [{ type: 'tab', tab: tab('before-convert-tab') }]),
+    {
+      ...session('convert-session', conversionTabs.map((savedTab) => ({ type: 'tab', tab: savedTab })), {
+        title: '  Converted group  ',
+        ...state,
+      }),
+      createdAt: 50,
+    },
+    session('after-convert', [{ type: 'tab', tab: tab('after-convert-tab') }]),
+  ]);
+  const before = await getSessions();
+  const storedBefore = (await fakeBrowser.storage.local.get('sessions')).sessions;
+  assert.deepEqual(await convertSessionToBrowserGroup('convert-session'), {
+    groupTitle: 'Converted group', renamed: false,
+  });
+  const after = await getSessions();
+  const convertedGroup = after[1].items[0].group;
+  assert.deepEqual(after.map((item) => item.id), before.map((item) => item.id));
+  assert.deepEqual(after[0], before[0]);
+  assert.deepEqual(after[2], before[2]);
+  assert.deepEqual(after[1], {
+    id: before[1].id,
+    createdAt: before[1].createdAt,
+    ...DEFAULT_SAVED_SESSION_STATE,
+    items: [{ type: 'group', group: convertedGroup }],
+  });
+  assert.match(convertedGroup.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.deepEqual(convertedGroup, {
+    id: convertedGroup.id,
+    title: 'Converted group',
+    createdAt: before[1].createdAt,
+    color: undefined,
+    grouped: true,
+    locked: before[1].locked,
+    pinned: before[1].pinned,
+    restoredAt: before[1].restoredAt,
+    archivedAt: before[1].archivedAt,
+    taskStatus: before[1].taskStatus,
+    taskCompletedAt: before[1].taskCompletedAt,
+    tabs: before[1].items.map((item) => item.tab),
+  });
+  assert.equal((await fakeBrowser.storage.local.get('sessions')).sessions.revision, storedBefore.revision + 1);
+  if (state.locked) {
+    await assert.rejects(() => removeSession('convert-session'), /包含已锁定/);
+  }
+}
+
+await writeSessions([
+  session('default-conversion', [{ type: 'tab', tab: tab('default-conversion-tab') }]),
+]);
+assert.deepEqual(await convertSessionToBrowserGroup('default-conversion'), {
+  groupTitle: '1 个标签页', renamed: false,
+});
+await writeSessions([
+  session('occupied-titles', [
+    { type: 'group', group: group('occupied-base', [tab('occupied-base-tab')], { title: '1 个标签页' }) },
+    { type: 'group', group: group('occupied-suffix', [tab('occupied-suffix-tab')], { title: '1 个标签页 1' }) },
+  ], { archivedAt: 200 }),
+  session('first-collision', [{ type: 'tab', tab: tab('first-collision-tab') }]),
+  session('second-collision', [{ type: 'tab', tab: tab('second-collision-tab') }], { title: '  1 个标签页  ' }),
+]);
+assert.deepEqual(await convertSessionToBrowserGroup('first-collision'), {
+  groupTitle: '1 个标签页 2', renamed: true,
+});
+assert.deepEqual(await convertSessionToBrowserGroup('second-collision'), {
+  groupTitle: '1 个标签页 3', renamed: true,
+});
+const beforeRepeat = await fakeBrowser.storage.local.get(null);
+await assert.rejects(() => convertSessionToBrowserGroup('first-collision'), /已包含标签组/);
+assert.deepEqual(await fakeBrowser.storage.local.get(null), beforeRepeat);
+for (const [items, errorPattern] of [
+  [[], /没有可转换/],
+  [[{ type: 'group', group: group('already-grouped', [tab('already-grouped-tab')]) }], /已包含标签组/],
+  [[
+    { type: 'tab', tab: tab('mixed-tab') },
+    { type: 'group', group: group('mixed-group', [tab('mixed-group-tab')]) },
+  ], /已包含标签组/],
+  [[
+    { type: 'tab', tab: tab('active-conversion-tab') },
+    { type: 'tab', tab: { ...tab('archived-conversion-tab'), archivedAt: 80 } },
+  ], /包含单独归档的标签，暂不支持转换/],
+]) {
+  await writeSessions([session('rejected-conversion', items)]);
+  const before = await fakeBrowser.storage.local.get(null);
+  await assert.rejects(() => convertSessionToBrowserGroup('rejected-conversion'), errorPattern);
+  assert.deepEqual(await fakeBrowser.storage.local.get(null), before);
+}
+const beforeMissingConversion = await fakeBrowser.storage.local.get(null);
+await assert.rejects(() => convertSessionToBrowserGroup('missing-conversion'), /找不到/);
+assert.deepEqual(await fakeBrowser.storage.local.get(null), beforeMissingConversion);
 
 await writeSessions([session('state-session', [{ type: 'tab', tab: tab('state-tab') }])]);
 await renameSession('state-session', '  Custom name  ');
@@ -840,6 +960,45 @@ fakeBrowser.tabs.update = async (id, changes) => ({ id, ...changes });
 fakeBrowser.tabs.remove = async (ids) => {
   removedTabs.push(...(Array.isArray(ids) ? ids : [ids]));
 };
+
+await writeSessions([
+  session('convert-and-open', [
+    { type: 'tab', tab: tab('convert-open-first') },
+    { type: 'tab', tab: tab('convert-open-second') },
+  ], { title: 'Converted browser group' }),
+]);
+const bindingsBeforeConversion = await fakeBrowser.storage.session.get(null);
+assert.deepEqual(await executeSavedPageCommand({
+  type: 'bok/convert-session-to-group', sessionId: 'convert-and-open',
+}), { groupTitle: 'Converted browser group', renamed: false });
+assert.deepEqual(createdTabs, [], 'conversion must not open browser tabs');
+assert.deepEqual(groupedTabs, [], 'conversion must not group browser tabs');
+assert.deepEqual(updatedGroups, [], 'conversion must not update browser groups');
+assert.deepEqual(removedTabs, [], 'conversion must not close browser tabs');
+assert.deepEqual(await fakeBrowser.storage.session.get(null), bindingsBeforeConversion);
+const convertedOpenGroup = (await getSavedSession('convert-and-open')).items[0].group;
+assert.deepEqual(await executeSavedPageCommand({
+  type: 'bok/open-session', sessionId: 'convert-and-open', destination: 'current-window',
+}, { currentWindowId: 5 }), {
+  openedTabs: 2, openedGroups: 1, destination: 'current-window',
+});
+assert.deepEqual(createdTabs.map((item) => item.url), [
+  'https://convert-open-first.example', 'https://convert-open-second.example',
+]);
+assert.deepEqual(groupedTabs[0].tabIds, [300, 301]);
+assert.equal(updatedGroups[0].changes.title, 'Converted browser group');
+const conversionBinding = (await fakeBrowser.storage.session.get('task-group-bindings'))[
+  'task-group-bindings'
+][`convert-and-open:${convertedOpenGroup.id}`];
+assert.equal(conversionBinding.browserGroupId, 41);
+assert.deepEqual(conversionBinding.savedTabIdByBrowserTabId, {
+  300: 'convert-open-first', 301: 'convert-open-second',
+});
+await fakeBrowser.storage.session.set(bindingsBeforeConversion);
+createdTabs.length = 0;
+groupedTabs.length = 0;
+updatedGroups.length = 0;
+nextBrowserTabId = 300;
 
 const orderedSession = session('ordered', [
   { type: 'tab', tab: tab('direct-a') },

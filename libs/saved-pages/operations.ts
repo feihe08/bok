@@ -10,6 +10,7 @@ import {
 import {
   setAutoArchivePeriod,
   convertGroupToBrowserGroup,
+  convertSessionToBrowserGroup,
   deduplicateGroup,
   getSavedGroup,
   getSavedSession,
@@ -132,6 +133,8 @@ export async function executeSavedPageCommand(
         destination: opened.destination,
       };
     }
+    case 'bok/convert-session-to-group':
+      return convertSessionToBrowserGroup(command.sessionId);
     case 'bok/remove-session': {
       await removeSession(command.sessionId);
       try {

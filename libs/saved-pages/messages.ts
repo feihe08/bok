@@ -21,6 +21,7 @@ export type SavedPageCommand =
       destination: OpenDestination;
     }
   | { type: 'bok/remove-session'; sessionId: string }
+  | { type: 'bok/convert-session-to-group'; sessionId: string }
   | { type: 'bok/rename-session'; sessionId: string; title: string }
   | { type: 'bok/set-session-pinned'; sessionId: string; pinned: boolean }
   | {
@@ -163,6 +164,7 @@ export function isSavedPageCommand(value: unknown): value is SavedPageCommand {
         command.destination === 'new-window'
       );
     case 'bok/remove-session':
+    case 'bok/convert-session-to-group':
       return true;
     case 'bok/rename-session':
       return typeof command.title === 'string';

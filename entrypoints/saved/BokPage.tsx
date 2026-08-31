@@ -44,6 +44,7 @@ type ManagedSession = {
   taskStatus: TaskStatus | null;
   taskCompletedAt: number | null;
   totalTabCount: number;
+  hasGroups: boolean;
   items: ManagedSessionItem[];
 };
 type ActionNotice = {
@@ -116,6 +117,7 @@ function getManagedSessions(sessions: SavedSession[]): ManagedSession[] {
         archivedAt: session.archivedAt,
         taskStatus: session.taskStatus,
         taskCompletedAt: session.taskCompletedAt,
+        hasGroups: session.items.some((item) => item.type === 'group'),
         totalTabCount: items.reduce(
           (total, item) => total + (item.type === 'tab' ? 1 : item.group.tabs.length),
           0,
@@ -1362,6 +1364,32 @@ export default function BokPage() {
     focusSessionTitleButton(sessionId);
   }
 
+  async function convertSessionToGroup(session: ManagedSession) {
+    if (changingSessionId || openingCommandRef.current) return;
+    closeSessionMenu();
+    document.getElementById('saved-groups')?.focus({ preventScroll: true });
+    setChangingSessionId(session.id);
+    try {
+      const result = await runCommand({
+        type: 'bok/convert-session-to-group',
+        sessionId: session.id,
+      });
+      const groupTitle = result && 'groupTitle' in result
+        ? result.groupTitle
+        : getSessionTitle(session);
+      const renamed = result && 'renamed' in result && result.renamed;
+      setActionNotice({
+        type: 'success',
+        message: `已转换为标签组“${groupTitle}”${renamed ? '（名称重复，已自动调整）' : ''}`,
+      });
+    } catch (error) {
+      showCommandError('转换为标签组', error);
+      focusSessionMenuTrigger(session.id);
+    } finally {
+      setChangingSessionId('');
+    }
+  }
+
   async function toggleSessionPinned(session: ManagedSession) {
     if (changingSessionId || session.archivedAt !== null) return;
     closeSessionMenu();
@@ -1963,6 +1991,10 @@ export default function BokPage() {
     const changing = changingSessionId === session.id;
     const opening = openingSessionId === session.id;
     const archived = session.archivedAt !== null;
+    const hasOnlyDirectTabs = session.items.length > 0 && !session.hasGroups;
+    const hasArchivedTabs = session.items.some(
+      (item) => item.type === 'tab' && item.tab.archivedAt !== null,
+    );
     const lockedGroup = hasLockedGroup(session);
     const deleteBlocked = session.locked || lockedGroup;
     const deleteBlockedMessage = session.locked
@@ -2103,12 +2135,25 @@ export default function BokPage() {
                   </svg>
                   在新窗口打开
                 </button>
+                {hasOnlyDirectTabs && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={hasArchivedTabs}
+                    title={hasArchivedTabs ? '包含单独归档的标签，暂不支持转换为标签组' : undefined}
+                    ref={(element) => setSessionMenuItemRef(session.id, 1, element)}
+                    onClick={() => void convertSessionToGroup(session)}
+                  >
+                    <BrowserGroupIcon />
+                    转换为标签组
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
                   disabled={archived}
                   title={archived ? '归档中的保存记录不能固定' : undefined}
-                  ref={(element) => setSessionMenuItemRef(session.id, 1, element)}
+                  ref={(element) => setSessionMenuItemRef(session.id, 2, element)}
                   onClick={() => void toggleSessionPinned(session)}
                 >
                   <PinIcon />
@@ -2117,7 +2162,7 @@ export default function BokPage() {
                 <button
                   type="button"
                   role="menuitem"
-                  ref={(element) => setSessionMenuItemRef(session.id, 2, element)}
+                  ref={(element) => setSessionMenuItemRef(session.id, 3, element)}
                   onClick={() => void toggleSessionArchived(session)}
                 >
                   <ArchiveIcon restore={archived} />
@@ -2130,7 +2175,7 @@ export default function BokPage() {
                     type="button"
                     role="menuitemradio"
                     aria-checked={session.taskStatus === status}
-                    ref={(element) => setSessionMenuItemRef(session.id, 3 + index, element)}
+                    ref={(element) => setSessionMenuItemRef(session.id, 4 + index, element)}
                     onClick={() => void setSessionTaskStatus(session, status)}
                   >
                     <TaskIcon status={status} />
@@ -2141,7 +2186,7 @@ export default function BokPage() {
                   type="button"
                   role="menuitem"
                   disabled={session.taskStatus === null}
-                  ref={(element) => setSessionMenuItemRef(session.id, 6, element)}
+                  ref={(element) => setSessionMenuItemRef(session.id, 7, element)}
                   onClick={() => void setSessionTaskStatus(session, null)}
                 >
                   <TaskOffIcon />
@@ -2151,7 +2196,7 @@ export default function BokPage() {
                 <button
                   type="button"
                   role="menuitem"
-                  ref={(element) => setSessionMenuItemRef(session.id, 7, element)}
+                  ref={(element) => setSessionMenuItemRef(session.id, 8, element)}
                   onClick={() => void toggleSessionLocked(session)}
                 >
                   <LockIcon open={session.locked} />
@@ -2163,7 +2208,7 @@ export default function BokPage() {
                   className="group-menu__danger"
                   disabled={deleteBlocked}
                   title={deleteBlocked ? deleteBlockedMessage : undefined}
-                  ref={(element) => setSessionMenuItemRef(session.id, 8, element)}
+                  ref={(element) => setSessionMenuItemRef(session.id, 9, element)}
                   onClick={() => void deleteSession(session)}
                 >
                   <svg viewBox="0 0 20 20" aria-hidden="true">

@@ -8,6 +8,7 @@ import {
   getDefaultGroupTitle,
   getSavedGroupTitle,
   normalizeGroupTitle,
+  reserveNumericGroupTitle,
   reserveTimestampedGroupTitle,
   type GroupedTitleChange,
 } from './group-names.ts';
@@ -21,7 +22,11 @@ import type {
   SavedTab,
 } from './model.ts';
 import { getSessions, writeSessions } from './persistence.ts';
-import { getSessionGroups, getStandaloneGroupId } from './session-items.ts';
+import {
+  DEFAULT_SAVED_SESSION_STATE,
+  getSessionGroups,
+  getStandaloneGroupId,
+} from './session-items.ts';
 import {
   getSavedPagesAutoArchivePeriod,
   setSavedPagesAutoArchivePeriod,
@@ -450,6 +455,49 @@ export async function renameGroup(
   }
   group.title = normalizedTitle;
   await writeSessions(sessions);
+}
+
+export async function convertSessionToBrowserGroup(
+  sessionId: string,
+): Promise<ConvertGroupResult> {
+  const sessions = await getSessions();
+  const session = requireSession(sessions, sessionId);
+  if (session.items.length === 0) {
+    throw new Error('保存记录中没有可转换的标签页');
+  }
+  const tabs: SavedTab[] = [];
+  for (const item of session.items) {
+    if (item.type !== 'tab') {
+      throw new Error('保存记录已包含标签组，无法转换');
+    }
+    if (item.tab.archivedAt !== null) {
+      throw new Error('保存记录包含单独归档的标签，暂不支持转换为标签组');
+    }
+    tabs.push(item.tab);
+  }
+
+  const requestedTitle = session.title.trim() || getDefaultGroupTitle(tabs.length);
+  const groupTitle = reserveNumericGroupTitle(
+    requestedTitle,
+    collectGroupedTitles(sessions),
+  );
+  const group: SavedGroup = {
+    id: crypto.randomUUID(),
+    title: groupTitle,
+    createdAt: session.createdAt,
+    grouped: true,
+    locked: session.locked,
+    pinned: session.pinned,
+    restoredAt: session.restoredAt,
+    archivedAt: session.archivedAt,
+    taskStatus: session.taskStatus,
+    taskCompletedAt: session.taskCompletedAt,
+    tabs,
+  };
+  Object.assign(session, DEFAULT_SAVED_SESSION_STATE);
+  session.items = [{ type: 'group', group }];
+  await writeSessions(sessions);
+  return { groupTitle, renamed: groupTitle !== requestedTitle };
 }
 
 export async function convertGroupToBrowserGroup(
