@@ -33,7 +33,6 @@ import type {
 } from '../libs/backup/model';
 import {
   ensureSavedPageOnBrowserStartup,
-  isSavedPageUrl,
   openOrFocusSavedPage,
   saveAndCloseTab,
   saveAndCloseTabToGroup,
@@ -76,7 +75,6 @@ const TASK_GROUP_RECONCILE_DEBOUNCE_MS = 120;
 const GROUP_BINDING_RESTORE_DEBOUNCE_MS = 750;
 const BOOKMARK_DEFAULT_FOLDER_DEBOUNCE_MS = 250;
 const SAVED_PAGE_STARTUP_RESTORE_DELAY_MS = 1_000;
-const SAVED_PAGE_STARTUP_RESTORE_WINDOW_MS = 15_000;
 const SAVED_PAGE_STARTUP_INITIAL_MAX_DELAY_MS = 5_000;
 const OPEN_BOK_MENU_ID = 'bok/open';
 const ADD_TO_READING_LIST_MENU_ID = 'bok/add-to-reading-list';
@@ -175,18 +173,8 @@ let contextMenuQueue = Promise.resolve();
 let taskGroupReconcileTimer: ReturnType<typeof setTimeout> | undefined;
 let groupBindingRestoreTimer: ReturnType<typeof setTimeout> | undefined;
 let bookmarkDefaultFolderTimer: ReturnType<typeof setTimeout> | undefined;
-interface SavedPageStartupRestore {
-  deadline: number;
-  initialCheckDeadline: number;
-  checkTimer?: ReturnType<typeof setTimeout>;
-  expiryTimer?: ReturnType<typeof setTimeout>;
-  initialCheckStarted: boolean;
-  tabChangeVersion: number;
-  ownedTab?: { id: number; windowId: number };
-  invalidatedTabIds: Set<number>;
-}
-
-let savedPageStartupRestore: SavedPageStartupRestore | undefined;
+let savedPageStartupCheckTimer: ReturnType<typeof setTimeout> | undefined;
+let savedPageStartupCheckDeadline: number | undefined;
 const readingListFeedbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const readingListFeedbackTokens = new Map<number, object>();
 const pendingTaskGroupAdoptionIds = new Set<number>();
@@ -207,117 +195,17 @@ function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
   return task;
 }
 
-function isSavedPageStartupRestoreActive(state: SavedPageStartupRestore): boolean {
-  return savedPageStartupRestore === state && Date.now() < state.deadline;
-}
-
-function finishSavedPageStartupRestore(state: SavedPageStartupRestore): void {
-  if (savedPageStartupRestore !== state) return;
-  clearTimeout(state.checkTimer);
-  clearTimeout(state.expiryTimer);
-  savedPageStartupRestore = undefined;
-}
-
-function invalidateSavedPageStartupTab(tabId: number): void {
-  const state = savedPageStartupRestore;
-  if (!state || !isSavedPageStartupRestoreActive(state)) return;
-  state.invalidatedTabIds.add(tabId);
-  if (state.ownedTab?.id === tabId) finishSavedPageStartupRestore(state);
-}
-
-function handleSavedPageStartupTabChange(): void {
-  const state = savedPageStartupRestore;
-  if (!state || !isSavedPageStartupRestoreActive(state)) return;
-  state.tabChangeVersion += 1;
-  scheduleSavedPageStartupCheck();
-}
-
-function isUntouchedStartupTab(
-  state: SavedPageStartupRestore,
-  tab: { id?: number; windowId: number; url?: string; pendingUrl?: string; pinned: boolean },
-): boolean {
-  return (
-    isSavedPageStartupRestoreActive(state) &&
-    state.ownedTab !== undefined &&
-    tab.id === state.ownedTab.id &&
-    tab.windowId === state.ownedTab.windowId &&
-    !state.invalidatedTabIds.has(state.ownedTab.id) &&
-    tab.pinned &&
-    (tab.pendingUrl || tab.url) === browser.runtime.getURL('/saved.html')
-  );
-}
-
-async function reconcileSavedPageStartupRestore(
-  state: SavedPageStartupRestore,
-): Promise<void> {
-  if (!isSavedPageStartupRestoreActive(state) || !state.ownedTab) return;
-  const tabs = await browser.tabs.query({});
-  if (!isSavedPageStartupRestoreActive(state)) return;
-  const ownedTab = tabs.find((tab) => tab.id === state.ownedTab?.id);
-  if (!ownedTab || !isUntouchedStartupTab(state, ownedTab)) {
-    finishSavedPageStartupRestore(state);
-    return;
-  }
-  const restoredTabs = tabs.filter(
-    (tab) => tab.id != null && tab.id !== ownedTab.id && isSavedPageUrl(tab.pendingUrl || tab.url),
-  );
-  if (restoredTabs.length === 0) return;
-  for (const tab of restoredTabs) {
-    if (!isSavedPageStartupRestoreActive(state)) return;
-    if (!tab.pinned && tab.id != null) await browser.tabs.update(tab.id, { pinned: true });
-  }
-  if (!isSavedPageStartupRestoreActive(state)) return;
-  // A restored tab may disappear during these reads. Keep our tab in that case.
-  const tabChangeVersion = state.tabChangeVersion;
-  const currentTabs = await browser.tabs.query({});
-  if (!isSavedPageStartupRestoreActive(state)) return;
-  if (!currentTabs.some(
-    (tab) => tab.id != null && tab.id !== ownedTab.id && isSavedPageUrl(tab.pendingUrl || tab.url),
-  )) return;
-  const currentOwnedTab = await browser.tabs.get(state.ownedTab.id);
-  if (!isUntouchedStartupTab(state, currentOwnedTab)) {
-    finishSavedPageStartupRestore(state);
-    return;
-  }
-  if (state.tabChangeVersion !== tabChangeVersion) return;
-  await browser.tabs.remove(state.ownedTab.id);
-  finishSavedPageStartupRestore(state);
-}
-
 function scheduleSavedPageStartupCheck(): void {
-  const state = savedPageStartupRestore;
-  if (!state || !isSavedPageStartupRestoreActive(state)) return;
-  if (state.initialCheckStarted && state.checkTimer !== undefined) return;
-  clearTimeout(state.checkTimer);
-  const delay = state.initialCheckStarted
-    ? 0
-    : Math.min(
-        SAVED_PAGE_STARTUP_RESTORE_DELAY_MS,
-        Math.max(0, state.initialCheckDeadline - Date.now()),
-      );
-  state.checkTimer = setTimeout(() => {
-    state.checkTimer = undefined;
-    void enqueueOperation(async () => {
-      if (!isSavedPageStartupRestoreActive(state)) return;
-      if (!state.initialCheckStarted) {
-        state.initialCheckStarted = true;
-        const created = await ensureSavedPageOnBrowserStartup(
-          () => isSavedPageStartupRestoreActive(state),
-        );
-        if (!isSavedPageStartupRestoreActive(state)) return;
-        if (created?.id == null) {
-          finishSavedPageStartupRestore(state);
-          return;
-        }
-        state.ownedTab = { id: created.id, windowId: created.windowId };
-        if (!isUntouchedStartupTab(state, created)) {
-          finishSavedPageStartupRestore(state);
-          return;
-        }
-      }
-      await reconcileSavedPageStartupRestore(state);
-    }).catch((error) => {
-      finishSavedPageStartupRestore(state);
+  if (savedPageStartupCheckDeadline === undefined) return;
+  clearTimeout(savedPageStartupCheckTimer);
+  const delay = Math.min(
+    SAVED_PAGE_STARTUP_RESTORE_DELAY_MS,
+    Math.max(0, savedPageStartupCheckDeadline - Date.now()),
+  );
+  savedPageStartupCheckTimer = setTimeout(() => {
+    savedPageStartupCheckTimer = undefined;
+    savedPageStartupCheckDeadline = undefined;
+    void enqueueOperation(ensureSavedPageOnBrowserStartup).catch((error) => {
       console.error('[bok] failed to open Bok after browser startup', error);
     });
   }, delay);
@@ -800,19 +688,7 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onStartup.addListener(() => {
-    if (savedPageStartupRestore) finishSavedPageStartupRestore(savedPageStartupRestore);
-    const state: SavedPageStartupRestore = {
-      deadline: Date.now() + SAVED_PAGE_STARTUP_RESTORE_WINDOW_MS,
-      initialCheckDeadline: Date.now() + SAVED_PAGE_STARTUP_INITIAL_MAX_DELAY_MS,
-      initialCheckStarted: false,
-      tabChangeVersion: 0,
-      invalidatedTabIds: new Set(),
-    };
-    savedPageStartupRestore = state;
-    state.expiryTimer = setTimeout(
-      () => finishSavedPageStartupRestore(state),
-      SAVED_PAGE_STARTUP_RESTORE_WINDOW_MS,
-    );
+    savedPageStartupCheckDeadline = Date.now() + SAVED_PAGE_STARTUP_INITIAL_MAX_DELAY_MS;
     scheduleSavedPageStartupCheck();
   });
 
@@ -853,19 +729,11 @@ export default defineBackground(() => {
     }
   });
 
-  browser.tabs.onCreated.addListener(handleSavedPageStartupTabChange);
+  browser.tabs.onCreated.addListener(scheduleSavedPageStartupCheck);
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    const savedPageUrl = browser.runtime.getURL('/saved.html');
-    if (
-      (changeInfo.url !== undefined && changeInfo.url !== savedPageUrl) ||
-      (tab.pendingUrl && tab.pendingUrl !== savedPageUrl) ||
-      changeInfo.pinned === false
-    ) {
-      invalidateSavedPageStartupTab(tabId);
-    }
-    if (changeInfo.url !== undefined || changeInfo.status !== undefined || tab.pendingUrl) {
-      handleSavedPageStartupTabChange();
+    if (changeInfo.url !== undefined || changeInfo.status !== undefined) {
+      scheduleSavedPageStartupCheck();
     }
     if (changeInfo.url !== undefined) clearReadingListFeedback(tabId);
     if (
@@ -950,8 +818,6 @@ export default defineBackground(() => {
   });
 
   browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
-    invalidateSavedPageStartupTab(tabId);
-    handleSavedPageStartupTabChange();
     clearReadingListFeedback(tabId);
     if (removeInfo.isWindowClosing) {
       markTaskGroupWindowClosing(removeInfo.windowId);
