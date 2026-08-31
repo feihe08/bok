@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { mock } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fakeBrowser } from 'wxt/testing';
 
 fakeBrowser.reset();
@@ -24,12 +26,12 @@ function createEvent() {
 
 async function flushAsyncWork() {
   for (let index = 0; index < 4; index += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTurn();
   }
 }
 
 async function waitForAsyncWork(delayMs) {
-  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  mock.timers.tick(delayMs);
   await flushAsyncWork();
 }
 
@@ -49,6 +51,7 @@ const contextMenuClicked = createEvent();
 const tabCreated = createEvent();
 const tabUpdated = createEvent();
 const actionClicked = createEvent();
+const tabRemoved = createEvent();
 const menuDefinitions = [];
 const badgeUpdates = [];
 const titleUpdates = [];
@@ -64,7 +67,7 @@ fakeBrowser.tabs.onCreated = tabCreated;
 fakeBrowser.tabs.onUpdated = tabUpdated;
 fakeBrowser.tabs.onActivated = createEvent();
 fakeBrowser.tabs.onMoved = createEvent();
-fakeBrowser.tabs.onRemoved = createEvent();
+fakeBrowser.tabs.onRemoved = tabRemoved;
 fakeBrowser.permissions.contains = async () => false;
 fakeBrowser.permissions.onAdded = createEvent();
 fakeBrowser.permissions.onRemoved = createEvent();
@@ -94,17 +97,25 @@ const tabsById = new Map();
 const createdTabs = [];
 const updatedTabs = [];
 const updatedWindows = [];
+const removedTabs = [];
+let afterTabCreated;
+let afterTabsQueried;
+let beforeTabReturned;
 let tabGetCalls = 0;
 
 fakeBrowser.tabs.get = async (tabId) => {
   tabGetCalls += 1;
-  return tabsById.get(tabId);
+  const tab = tabsById.get(tabId);
+  await beforeTabReturned?.(tab);
+  return tab;
 };
 fakeBrowser.tabs.query = async (query) => {
   if (query.url) {
     return [...tabsById.values()].filter((tab) => tab.url === query.url);
   }
-  return [...tabsById.values()];
+  const tabs = [...tabsById.values()];
+  await afterTabsQueried?.();
+  return tabs;
 };
 fakeBrowser.tabs.create = async (details) => {
   const tab = {
@@ -114,6 +125,9 @@ fakeBrowser.tabs.create = async (details) => {
     ...details,
   };
   createdTabs.push(tab);
+  tabsById.set(tab.id, tab);
+  tabCreated.emit(tab);
+  await afterTabCreated?.(tab);
   return tab;
 };
 fakeBrowser.tabs.update = async (tabId, details) => {
@@ -121,6 +135,12 @@ fakeBrowser.tabs.update = async (tabId, details) => {
   const tab = tabsById.get(tabId);
   if (tab) Object.assign(tab, details);
   return tab;
+};
+fakeBrowser.tabs.remove = async (tabId) => {
+  removedTabs.push(tabId);
+  const tab = tabsById.get(tabId);
+  tabsById.delete(tabId);
+  tabRemoved.emit(tabId, { windowId: tab?.windowId ?? 10, isWindowClosing: false });
 };
 fakeBrowser.windows.update = async (windowId, details) => {
   updatedWindows.push({ windowId, details });
@@ -132,6 +152,7 @@ const {
 const { getReadingListItems } = await import('../libs/reading-list/store.ts');
 const { isReadingListCommand } = await import('../libs/reading-list/messages.ts');
 await import('../entrypoints/background.ts');
+mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
 backgroundSetup();
 installed.emit();
 await flushAsyncWork();
@@ -300,6 +321,7 @@ assert.deepEqual(createdTabs.at(-1), {
   pinned: true,
 });
 
+tabsById.clear();
 const restoredTab = {
   id: 21,
   windowId: 20,
@@ -339,6 +361,260 @@ assert.equal(updatedWindows.length, windowsBeforeRestoredStartup);
 assert.equal(tabsById.get(21).active, false);
 assert.equal(tabsById.get(22).active, false);
 
+const savedPageUrl = 'chrome-extension://bok/saved.html';
+
+function addRestoredSavedTab(id, details = {}) {
+  const tab = {
+    id,
+    windowId: 20,
+    groupId: -1,
+    url: savedPageUrl,
+    active: false,
+    pinned: true,
+    ...details,
+  };
+  tabsById.set(id, tab);
+  tabCreated.emit(tab);
+  return tab;
+}
+
+async function startWithoutSavedPage() {
+  tabsById.clear();
+  startup.emit();
+  await waitForStartupWork();
+  const tab = createdTabs.at(-1);
+  assert.equal(tab.url, savedPageUrl);
+  assert.equal(tabsById.has(tab.id), true);
+  return tab;
+}
+
+for (const suffix of ['#saved-groups', '?source=bookmark', '?source=bookmark#saved-groups']) {
+  for (const pending of [false, true]) {
+    tabsById.clear();
+    const tab = addRestoredSavedTab(40, {
+      url: pending ? 'about:blank' : savedPageUrl + suffix,
+      ...(pending ? { pendingUrl: savedPageUrl + suffix } : {}),
+      pinned: false,
+    });
+    const before = createdTabs.length;
+    const updated = updatedTabs.length;
+    const focused = updatedWindows.length;
+    startup.emit();
+    await waitForStartupWork();
+    assert.equal(createdTabs.length, before, 'query/hash variants must reuse the existing page');
+    assert.deepEqual(updatedTabs.slice(updated), [{ tabId: tab.id, details: { pinned: true } }]);
+    assert.equal(updatedWindows.length, focused);
+    assert.equal(tab.active, false);
+    tab.pinned = false;
+    tabUpdated.emit(tab.id, { pinned: false }, tab);
+    await waitForStartupWork();
+    assert.equal(tab.pinned, false, 'startup must stop once an existing page was found');
+  }
+}
+
+for (const details of [
+  { url: 'chrome-extension://other/saved.html#saved-groups' },
+  { url: 'chrome-extension://bok/options.html' },
+  { url: 'chrome-extension://bok/saved.html/other' },
+  { url: savedPageUrl, pendingUrl: 'https://example.com/leaving-bok' },
+]) {
+  tabsById.clear();
+  addRestoredSavedTab(41, details);
+  const before = createdTabs.length;
+  startup.emit();
+  await waitForStartupWork();
+  assert.equal(createdTabs.length, before + 1, 'unrelated or outgoing pages must not suppress startup');
+}
+
+const autoBeforeLateRestore = await startWithoutSavedPage();
+const createdBeforeLateRestore = createdTabs.length;
+const removedBeforeLateRestore = removedTabs.length;
+const focusedBeforeLateRestore = updatedWindows.length;
+addRestoredSavedTab(51, { url: savedPageUrl + '#saved-groups', pinned: false });
+addRestoredSavedTab(52, { windowId: 30, url: undefined, pendingUrl: savedPageUrl + '?restored=1' });
+await waitForStartupWork();
+assert.equal(createdTabs.length, createdBeforeLateRestore);
+assert.deepEqual(removedTabs.slice(removedBeforeLateRestore), [autoBeforeLateRestore.id]);
+assert.equal(tabsById.get(51).pinned, true);
+assert.equal(tabsById.get(52).pinned, true);
+assert.equal(tabsById.get(51).active, false);
+assert.equal(updatedWindows.length, focusedBeforeLateRestore);
+assert.equal(tabsById.has(52), true, 'historical duplicate pages must be preserved');
+
+// Chrome may restore a tab after the initial query snapshot, before create starts.
+tabsById.clear();
+let injectedAfterQuery = false;
+afterTabsQueried = async () => {
+  afterTabsQueried = undefined;
+  injectedAfterQuery = true;
+  addRestoredSavedTab(53);
+};
+const removedBeforeQueryRace = removedTabs.length;
+startup.emit();
+await waitForStartupWork();
+assert.equal(injectedAfterQuery, true);
+assert.equal(tabsById.has(53), true);
+assert.deepEqual(removedTabs.slice(removedBeforeQueryRace), [createdTabs.at(-1).id]);
+
+// onCreated can precede the resolution of the tabs.create promise.
+tabsById.clear();
+afterTabCreated = async () => {
+  afterTabCreated = undefined;
+  addRestoredSavedTab(54);
+};
+const removedBeforeCreateRace = removedTabs.length;
+startup.emit();
+await waitForStartupWork();
+assert.equal(tabsById.has(54), true);
+assert.deepEqual(removedTabs.slice(removedBeforeCreateRace), [createdTabs.at(-1).id]);
+
+for (const change of ['navigate', 'hash', 'query', 'pending', 'unpin', 'close']) {
+  tabsById.clear();
+  const before = removedTabs.length;
+  let changedTab;
+  afterTabCreated = async (tab) => {
+    afterTabCreated = undefined;
+    changedTab = tab;
+    if (change === 'close') {
+      tabsById.delete(tab.id);
+      tabRemoved.emit(tab.id, { windowId: tab.windowId, isWindowClosing: false });
+    } else {
+      const info = change === 'unpin'
+        ? { pinned: false }
+        : change === 'pending'
+          ? { status: 'loading' }
+          : { url: change === 'navigate' ? 'https://example.com/user-page' : savedPageUrl + (change === 'hash' ? '#saved-groups' : '?user=1') };
+      Object.assign(tab, info);
+      if (change === 'pending') tab.pendingUrl = 'https://example.com/pending';
+      tabUpdated.emit(tab.id, info, tab);
+      // Returning to the original shape must not re-arm automatic removal.
+      Object.assign(tab, { url: savedPageUrl, pendingUrl: undefined, pinned: true });
+    }
+    addRestoredSavedTab(55);
+  };
+  startup.emit();
+  await waitForStartupWork();
+  assert.equal(removedTabs.length, before, `${change} before create resolves must relinquish ownership`);
+  assert.equal(tabsById.has(55), true);
+  assert.equal(tabsById.has(changedTab.id), change !== 'close');
+}
+
+for (const change of ['navigate', 'pending', 'unpin', 'close', 'window']) {
+  const candidate = await startWithoutSavedPage();
+  const before = removedTabs.length;
+  const created = createdTabs.length;
+  if (change === 'close') {
+    tabsById.delete(candidate.id);
+    tabRemoved.emit(candidate.id, { windowId: candidate.windowId, isWindowClosing: false });
+  } else if (change === 'window') {
+    candidate.windowId = 99;
+  } else {
+    const info = change === 'unpin' ? { pinned: false }
+      : change === 'pending' ? { status: 'loading' }
+        : { url: 'https://example.com/user-page' };
+    Object.assign(candidate, info);
+    if (change === 'pending') candidate.pendingUrl = 'https://example.com/pending';
+    tabUpdated.emit(candidate.id, info, candidate);
+  }
+  addRestoredSavedTab(56);
+  await waitForStartupWork();
+  assert.equal(removedTabs.length, before, `${change} must protect the startup page`);
+  assert.equal(createdTabs.length, created, 'a relinquished startup page must never be recreated');
+  if (change === 'unpin') assert.equal(candidate.pinned, false);
+}
+
+const ownerChangedDuringGet = await startWithoutSavedPage();
+addRestoredSavedTab(57);
+const removedBeforeFinalGet = removedTabs.length;
+beforeTabReturned = async (tab) => {
+  if (tab?.id !== ownerChangedDuringGet.id) return;
+  beforeTabReturned = undefined;
+  tabUpdated.emit(tab.id, { url: savedPageUrl + '#saved-groups' }, { ...tab, url: savedPageUrl + '#saved-groups' });
+};
+await waitForStartupWork();
+beforeTabReturned = undefined;
+assert.equal(removedTabs.length, removedBeforeFinalGet, 'a URL change during final get must invalidate ownership');
+
+const ownerWithDisappearingOriginal = await startWithoutSavedPage();
+addRestoredSavedTab(58, { pinned: false });
+const normalUpdateTab = fakeBrowser.tabs.update;
+fakeBrowser.tabs.update = async (tabId, details) => {
+  const tab = await normalUpdateTab(tabId, details);
+  if (tabId === 58) {
+    tabsById.delete(tabId);
+    tabRemoved.emit(tabId, { windowId: 20, isWindowClosing: false });
+  }
+  return tab;
+};
+const removedBeforeDisappearingOriginal = removedTabs.length;
+await waitForStartupWork();
+fakeBrowser.tabs.update = normalUpdateTab;
+assert.equal(removedTabs.length, removedBeforeDisappearingOriginal, 'a disappearing original must not cause the last Bok page to close');
+assert.equal(tabsById.has(ownerWithDisappearingOriginal.id), true);
+
+const ownerWhenOriginalClosesDuringGet = await startWithoutSavedPage();
+addRestoredSavedTab(60);
+const removedBeforeOriginalClosesDuringGet = removedTabs.length;
+beforeTabReturned = async (tab) => {
+  if (tab?.id !== ownerWhenOriginalClosesDuringGet.id) return;
+  beforeTabReturned = undefined;
+  tabsById.delete(60);
+  tabRemoved.emit(60, { windowId: 20, isWindowClosing: false });
+};
+await waitForStartupWork();
+beforeTabReturned = undefined;
+assert.equal(removedTabs.length, removedBeforeOriginalClosesDuringGet, 'the last Bok must survive if the original closes during final get');
+assert.equal(tabsById.has(ownerWhenOriginalClosesDuringGet.id), true);
+
+// An in-flight initial query must not create a tab after startup has expired.
+tabsById.clear();
+afterTabsQueried = async () => {
+  afterTabsQueried = undefined;
+  mock.timers.tick(15_000);
+};
+const createdBeforeExpiredQuery = createdTabs.length;
+startup.emit();
+await waitForStartupWork();
+assert.equal(createdTabs.length, createdBeforeExpiredQuery);
+
+const ownerDuringBusyLateRestore = await startWithoutSavedPage();
+addRestoredSavedTab(61, { pinned: false });
+const removedBeforeBusyLateRestore = removedTabs.length;
+for (let index = 0; index < 17; index += 1) {
+  await waitForAsyncWork(900);
+  tabUpdated.emit(2000 + index, { status: 'loading' }, { id: 2000 + index, windowId: 20, url: 'https://example.com/' });
+}
+assert.deepEqual(removedTabs.slice(removedBeforeBusyLateRestore), [ownerDuringBusyLateRestore.id]);
+assert.equal(tabsById.get(61).pinned, true, 'unrelated loading events must not starve late-restore reconciliation');
+
+const ownerNearDeadline = await startWithoutSavedPage();
+await waitForAsyncWork(13_700);
+const removedBeforeNearDeadline = removedTabs.length;
+addRestoredSavedTab(62);
+await waitForAsyncWork(50);
+assert.deepEqual(removedTabs.slice(removedBeforeNearDeadline), [ownerNearDeadline.id], 'a recognized late Bok should be reconciled promptly near the deadline');
+
+const ownerAfterDeadline = await startWithoutSavedPage();
+const removedBeforeDeadline = removedTabs.length;
+await waitForAsyncWork(15_000);
+addRestoredSavedTab(59, { pinned: false });
+await waitForStartupWork();
+assert.equal(removedTabs.length, removedBeforeDeadline, 'startup cleanup must stop at its deadline');
+assert.equal(tabsById.has(ownerAfterDeadline.id), true);
+assert.equal(tabsById.get(59).pinned, false, 'later manual opening must not restart startup behavior');
+
+// A stream of restoring tabs must not extend the startup deadline indefinitely.
+tabsById.clear();
+startup.emit();
+const createdBeforeBusyRestore = createdTabs.length;
+for (let index = 0; index < 17; index += 1) {
+  await waitForAsyncWork(900);
+  tabCreated.emit({ id: 1000 + index, windowId: 20, url: 'https://example.com/' });
+}
+await waitForStartupWork();
+assert.equal(createdTabs.length, createdBeforeBusyRestore + 1, 'startup still checks once when restore never becomes quiet');
+await waitForAsyncWork(15_000);
+
 tabsById.clear();
 const createdBeforeActionClick = createdTabs.length;
 actionClicked.emit({ id: 12, windowId: 10 });
@@ -375,4 +651,5 @@ assert.deepEqual(
   { opened: false },
 );
 
+mock.timers.reset();
 console.log('reading-list background checks passed');

@@ -110,20 +110,26 @@ export async function openOrFocusSavedPage(
   }
 }
 
+export function isSavedPageUrl(url?: string): boolean {
+  return url?.split(/[?#]/, 1)[0] === browser.runtime.getURL('/saved.html');
+}
+
 /** Keep Bok available after Chrome starts without stealing focus when restored. */
-export async function ensureSavedPageOnBrowserStartup(): Promise<void> {
+export async function ensureSavedPageOnBrowserStartup(
+  canUpdate: () => boolean = () => true,
+): Promise<Tab | null> {
   const savedPageUrl = browser.runtime.getURL('/saved.html');
   const existing = (await browser.tabs.query({})).filter(
-    (tab) => tab.url === savedPageUrl || tab.pendingUrl === savedPageUrl,
+    (tab) => isSavedPageUrl(tab.pendingUrl || tab.url),
   );
+  if (!canUpdate()) return null;
 
   if (existing.length === 0) {
-    await browser.tabs.create({
+    return browser.tabs.create({
       url: savedPageUrl,
       active: true,
       pinned: true,
     });
-    return;
   }
 
   await Promise.all(
@@ -133,6 +139,7 @@ export async function ensureSavedPageOnBrowserStartup(): Promise<void> {
         : [],
     ),
   );
+  return null;
 }
 
 async function saveAndCloseSelection(
