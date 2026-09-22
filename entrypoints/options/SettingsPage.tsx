@@ -1239,7 +1239,7 @@ export default function SettingsPage() {
                     <small>
                       {state?.directoryName
                         ? `权限：${permissionLabel(directoryPermission)}`
-                        : '可以选择本机或 iCloud Drive 中的文件夹'}
+                        : '请选择本机文件夹保存备份'}
                     </small>
                   </span>
                 </div>
@@ -1386,8 +1386,7 @@ export default function SettingsPage() {
           </section>
 
           <p className="settings-footnote">
-            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。若选择 iCloud Drive，文件同步由
-            macOS 和 iCloud 负责。
+            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。备份文件仅写入你选择的本机文件夹。
           </p>
         </main>
       </div>

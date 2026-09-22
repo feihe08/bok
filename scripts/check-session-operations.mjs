@@ -11,6 +11,12 @@ const {
 } = await import('../libs/saved-pages/session-items.ts');
 const { isSavedPageCommand } = await import('../libs/saved-pages/messages.ts');
 const {
+  isPendingTabTaskFocusReady,
+  shouldKeepEmptyActiveSession,
+} = await import(
+  '../entrypoints/saved/session-view.ts'
+);
+const {
   getSessions,
   writeSessions,
 } = await import('../libs/saved-pages/persistence.ts');
@@ -25,10 +31,13 @@ const {
   removeSession,
   removeTab,
   renameSession,
+  setGroupArchived,
+  setGroupTaskStatus,
   setSessionArchived,
   setSessionLocked,
   setSessionPinned,
   setSessionTaskStatus,
+  setTabTaskStatus,
 } = await import('../libs/saved-pages/store.ts');
 const {
   bindOpenedTaskGroups,
@@ -160,6 +169,28 @@ for (const command of [
 ]) {
   assert.equal(isSavedPageCommand(command), false, JSON.stringify(command));
 }
+
+assert.equal(
+  shouldKeepEmptyActiveSession('todo', 'current', 'all', true),
+  true,
+  'no search keeps an empty active session',
+);
+assert.equal(
+  shouldKeepEmptyActiveSession('doing', 'current', 'doing', true),
+  true,
+  'a matching session title keeps the active task-filter result',
+);
+assert.equal(
+  shouldKeepEmptyActiveSession('doing', 'current', 'doing', false),
+  false,
+  'a non-matching session title excludes the empty session',
+);
+assert.equal(shouldKeepEmptyActiveSession('doing', 'current', 'todo', true), false);
+assert.equal(shouldKeepEmptyActiveSession('done', 'current', 'all', true), false);
+assert.equal(shouldKeepEmptyActiveSession('todo', 'archived', 'all', true), false);
+assert.equal(isPendingTabTaskFocusReady('doing', 'done'), false);
+assert.equal(isPendingTabTaskFocusReady('done', 'done'), true);
+assert.equal(isPendingTabTaskFocusReady(undefined, 'done'), true);
 
 const conversionTabs = [
   {
@@ -298,11 +329,158 @@ await setSessionTaskStatus('state-session', 'done');
 storedSession = await getSavedSession('state-session');
 assert.equal(storedSession.taskStatus, 'done');
 assert.equal(typeof storedSession.taskCompletedAt, 'number');
+assert.equal(typeof storedSession.archivedAt, 'number');
+await setSessionTaskStatus('state-session', 'todo');
+storedSession = await getSavedSession('state-session');
+assert.equal(storedSession.taskStatus, 'todo');
+assert.equal(storedSession.taskCompletedAt, null);
+assert.equal(storedSession.archivedAt, null);
+assert.equal(typeof storedSession.restoredAt, 'number');
+await assert.rejects(
+  () => setSessionArchived('state-session', true),
+  /Todo\/Doing/,
+);
 await setSessionTaskStatus('state-session', null);
 storedSession = await getSavedSession('state-session');
 assert.equal(storedSession.taskStatus, null);
 assert.equal(storedSession.taskCompletedAt, null);
+assert.equal(typeof storedSession.archivedAt, 'number');
 
+await writeSessions([
+  session(
+    'task-archive-session',
+    [
+      {
+        type: 'group',
+        group: {
+          ...group('task-archive-group', [
+            { ...tab('task-archive-first'), taskStatus: 'done', taskCompletedAt: 80 },
+            { ...tab('task-archive-second'), taskStatus: 'doing' },
+          ]),
+          archivedAt: 70,
+        },
+      },
+    ],
+    { archivedAt: 60 },
+  ),
+]);
+await setTabTaskStatus(
+  'task-archive-session',
+  'task-archive-group',
+  'task-archive-first',
+  'todo',
+);
+storedSession = await getSavedSession('task-archive-session');
+let storedGroup = storedSession.items[0].group;
+assert.equal(storedSession.archivedAt, null);
+assert.equal(storedGroup.archivedAt, null);
+assert.equal(storedGroup.tabs[0].taskStatus, 'todo');
+await assert.rejects(
+  () => setGroupArchived('task-archive-session', 'task-archive-group', true),
+  /Todo\/Doing/,
+);
+await assert.rejects(
+  () => setSessionArchived('task-archive-session', true),
+  /Todo\/Doing/,
+);
+await setTabTaskStatus(
+  'task-archive-session',
+  'task-archive-group',
+  'task-archive-first',
+  'done',
+);
+storedGroup = (await getSavedSession('task-archive-session')).items[0].group;
+assert.equal(storedGroup.archivedAt, null, 'another active tab keeps the group current');
+await setTabTaskStatus(
+  'task-archive-session',
+  'task-archive-group',
+  'task-archive-second',
+  'done',
+);
+storedGroup = (await getSavedSession('task-archive-session')).items[0].group;
+assert.equal(typeof storedGroup.archivedAt, 'number');
+
+await setGroupTaskStatus('task-archive-session', 'task-archive-group', 'doing');
+storedSession = await getSavedSession('task-archive-session');
+storedGroup = storedSession.items[0].group;
+assert.equal(storedSession.archivedAt, null);
+assert.equal(storedGroup.archivedAt, null);
+await setGroupTaskStatus('task-archive-session', 'task-archive-group', 'done');
+storedSession = await getSavedSession('task-archive-session');
+storedGroup = storedSession.items[0].group;
+assert.equal(storedSession.archivedAt, null, 'group completion does not archive its session');
+assert.equal(typeof storedGroup.archivedAt, 'number');
+
+await writeSessions([
+  session(
+    'direct-task-session',
+    [{
+      type: 'tab',
+      tab: { ...tab('direct-task-tab'), taskStatus: 'done', taskCompletedAt: 90, archivedAt: 80 },
+    }],
+    { archivedAt: 70 },
+  ),
+]);
+await setTabTaskStatus(
+  'direct-task-session',
+  'tab:direct-task-tab',
+  'direct-task-tab',
+  'doing',
+);
+storedSession = await getSavedSession('direct-task-session');
+assert.equal(storedSession.archivedAt, null);
+assert.equal(storedSession.items[0].tab.archivedAt, null);
+await setTabTaskStatus(
+  'direct-task-session',
+  'tab:direct-task-tab',
+  'direct-task-tab',
+  null,
+);
+storedSession = await getSavedSession('direct-task-session');
+assert.equal(storedSession.archivedAt, null, 'direct tab completion does not archive its session');
+assert.equal(typeof storedSession.items[0].tab.archivedAt, 'number');
+
+await writeSessions([
+  session(
+    'mixed-session-task',
+    [{
+      type: 'tab',
+      tab: { ...tab('mixed-session-active-tab'), taskStatus: 'doing' },
+    }],
+    { taskStatus: 'doing', archivedAt: 70 },
+  ),
+]);
+await setSessionTaskStatus('mixed-session-task', 'done');
+storedSession = await getSavedSession('mixed-session-task');
+assert.equal(storedSession.taskStatus, 'done');
+assert.equal(storedSession.archivedAt, null, 'active descendants keep a done session current');
+
+await writeSessions([
+  session(
+    'mixed-group-task',
+    [{
+      type: 'group',
+      group: {
+        ...group('mixed-active-group', [
+          { ...tab('mixed-group-active-tab'), taskStatus: 'todo' },
+        ]),
+        taskStatus: 'doing',
+        archivedAt: 80,
+      },
+    }],
+    { archivedAt: 70 },
+  ),
+]);
+await setGroupTaskStatus('mixed-group-task', 'mixed-active-group', null);
+storedSession = await getSavedSession('mixed-group-task');
+storedGroup = storedSession.items[0].group;
+assert.equal(storedGroup.taskStatus, null);
+assert.equal(storedGroup.archivedAt, null, 'active tabs keep an unmarked group current');
+assert.equal(storedSession.archivedAt, null, 'the active tab also restores its session');
+
+await writeSessions([
+  session('state-session', [{ type: 'tab', tab: tab('state-tab') }]),
+]);
 await setSessionLocked('state-session', true);
 await assert.rejects(() => removeSession('state-session'), /保存记录已锁定/);
 await assert.rejects(

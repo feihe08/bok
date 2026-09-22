@@ -13,7 +13,7 @@ Saved pages 和当前设置按机器名称隔离；阅读列表、Chrome 书签�
   Session/Group 的固定与锁定、Chrome Group 颜色、标签和目录字段。
 - 备份 `browser.storage.local.readingList` 中所有有效的长期好文收藏和纯文本备注。
 - 备份 `browser.storage.local.bookmarkArchiveStore` 中由用户明确归档的完整文件夹树。
-- 用户通过设置页选择一个本机或 iCloud Drive 文件夹，并为当前电脑设置唯一的机器名称。
+- 用户通过设置页选择一个本机文件夹，并为当前电脑设置唯一的机器名称。
 - 备份当前自动归档周期、主题，以及当前机器的书签整理 AI 配置。
 - 设置页可以导入 `bok-saved-pages.json`、`bok-reading-list.json` 和
   `bok-bookmark-archive.json`；当前不支持

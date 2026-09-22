@@ -95,6 +95,25 @@ function requireTab(group: SavedGroup, tabId: string): SavedTab {
   return tab;
 }
 
+function isActiveTask(taskStatus: SavedGroupTaskStatus | null): boolean {
+  return taskStatus === 'todo' || taskStatus === 'doing';
+}
+
+function hasActiveTask(group: SavedGroup): boolean {
+  return (
+    isActiveTask(group.taskStatus) ||
+    group.tabs.some((tab) => isActiveTask(tab.taskStatus))
+  );
+}
+
+function sessionHasActiveDescendant(session: SavedSession): boolean {
+  return session.items.some((item) =>
+    item.type === 'tab'
+      ? isActiveTask(item.tab.taskStatus)
+      : hasActiveTask(item.group),
+  );
+}
+
 export async function addSession(session: SavedSession): Promise<void> {
   const sessions = await getSessions();
   await writeSessions([session, ...sessions]);
@@ -192,6 +211,9 @@ export async function setSessionArchived(
   const sessions = await getSessions();
   const session = requireSession(sessions, sessionId);
   if (archived) {
+    if (isActiveTask(session.taskStatus) || sessionHasActiveDescendant(session)) {
+      throw new Error('Todo/Doing 任务需保持在当前视图，无法归档');
+    }
     session.pinned = false;
     session.archivedAt ??= Date.now();
   } else {
@@ -207,9 +229,18 @@ export async function setSessionTaskStatus(
 ): Promise<void> {
   const sessions = await getSessions();
   const session = requireSession(sessions, sessionId);
-  if (session.taskStatus === taskStatus) return;
-  session.taskStatus = taskStatus;
-  session.taskCompletedAt = taskStatus === 'done' ? Date.now() : null;
+  const now = Date.now();
+  if (session.taskStatus !== taskStatus) {
+    session.taskStatus = taskStatus;
+    session.taskCompletedAt = taskStatus === 'done' ? now : null;
+  }
+  if (isActiveTask(session.taskStatus) || sessionHasActiveDescendant(session)) {
+    if (session.archivedAt !== null) session.restoredAt = now;
+    session.archivedAt = null;
+  } else {
+    session.pinned = false;
+    session.archivedAt ??= now;
+  }
   await writeSessions(sessions);
 }
 
@@ -519,6 +550,9 @@ export async function setGroupArchived(
   const sessions = await getSessions();
   const group = requireGroup(requireSession(sessions, sessionId), groupId);
   if (archived) {
+    if (hasActiveTask(group)) {
+      throw new Error('Todo/Doing 任务需保持在当前视图，无法归档');
+    }
     group.pinned = false;
     group.archivedAt ??= Date.now();
   } else {
@@ -586,17 +620,27 @@ export async function setGroupTaskStatus(
   taskStatus: SavedGroupTaskStatus | null,
 ): Promise<ConvertGroupResult | null> {
   const sessions = await getSessions();
-  const group = requireGroup(requireSession(sessions, sessionId), groupId);
+  const session = requireSession(sessions, sessionId);
+  const group = requireGroup(session, groupId);
   const now = Date.now();
 
   if (group.taskStatus === null) {
-    if (taskStatus === null) return null;
-    group.taskStatus = 'doing';
-    group.taskCompletedAt = null;
-  } else {
-    if (group.taskStatus === taskStatus) return null;
+    if (taskStatus !== null) {
+      group.taskStatus = 'doing';
+      group.taskCompletedAt = null;
+    }
+  } else if (group.taskStatus !== taskStatus) {
     group.taskStatus = taskStatus;
     group.taskCompletedAt = taskStatus === 'done' ? now : null;
+  }
+  if (hasActiveTask(group)) {
+    if (session.archivedAt !== null) session.restoredAt = now;
+    if (group.archivedAt !== null) group.restoredAt = now;
+    session.archivedAt = null;
+    group.archivedAt = null;
+  } else {
+    group.pinned = false;
+    group.archivedAt ??= now;
   }
   await writeSessions(sessions);
   return null;
@@ -609,21 +653,43 @@ export async function setTabTaskStatus(
   taskStatus: SavedGroupTaskStatus | null,
 ): Promise<void> {
   const sessions = await getSessions();
-  const tab = requireAddressedTab(
-    requireSession(sessions, sessionId),
-    groupId,
-    tabId,
-  );
+  const session = requireSession(sessions, sessionId);
+  const standalone = groupId === getStandaloneGroupId(tabId);
+  const group = standalone ? null : requireGroup(session, groupId);
+  const tab = group
+    ? requireTab(group, tabId)
+    : requireAddressedTab(session, groupId, tabId);
   const now = Date.now();
 
   if (tab.taskStatus === null) {
-    if (taskStatus === null) return;
-    tab.taskStatus = 'doing';
-    tab.taskCompletedAt = null;
-  } else {
-    if (tab.taskStatus === taskStatus) return;
+    if (taskStatus !== null) {
+      tab.taskStatus = 'doing';
+      tab.taskCompletedAt = null;
+    }
+  } else if (tab.taskStatus !== taskStatus) {
     tab.taskStatus = taskStatus;
     tab.taskCompletedAt = taskStatus === 'done' ? now : null;
+  }
+  if (isActiveTask(tab.taskStatus)) {
+    if (session.archivedAt !== null) session.restoredAt = now;
+    session.archivedAt = null;
+    tab.archivedAt = null;
+    if (group) {
+      if (group.archivedAt !== null) group.restoredAt = now;
+      group.archivedAt = null;
+    }
+  } else if (group) {
+    if (hasActiveTask(group)) {
+      if (session.archivedAt !== null) session.restoredAt = now;
+      if (group.archivedAt !== null) group.restoredAt = now;
+      session.archivedAt = null;
+      group.archivedAt = null;
+    } else {
+      group.pinned = false;
+      group.archivedAt ??= now;
+    }
+  } else {
+    tab.archivedAt ??= now;
   }
   await writeSessions(sessions);
 }

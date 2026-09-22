@@ -750,7 +750,7 @@ button {
   cursor: pointer;
 }
 
-.group-menu button:not(:disabled):hover,
+.group-menu button:not(:disabled):not([aria-disabled="true"]):hover,
 .group-menu button:focus-visible {
   color: var(--accent-hover);
   background: var(--surface-subtle);
@@ -762,7 +762,8 @@ button {
   background: var(--danger-soft);
 }
 
-.group-menu button:disabled {
+.group-menu button:disabled,
+.group-menu button[aria-disabled="true"] {
   color: var(--text-muted);
   cursor: default;
 }

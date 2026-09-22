@@ -22,6 +22,10 @@ import type {
 import { readSessions } from '../../libs/saved-pages/persistence';
 import { AppHeader } from '../shared/AppHeader';
 import { useBokTheme } from '../shared/useBokTheme';
+import {
+  isPendingTabTaskFocusReady,
+  shouldKeepEmptyActiveSession,
+} from './session-view';
 
 type TaskFilter = 'all' | TaskStatus;
 type OpenGroupOptions = {
@@ -67,6 +71,11 @@ type DraggedTab = {
   sourceSessionId: string;
   sourceGroupId: string | null;
 };
+type PendingTabTaskFocus = {
+  tabId: string;
+  expectedStatus: TaskStatus | null;
+  preferredControl: 'button' | 'status';
+};
 type TaskCounts = Record<TaskStatus, { sessions: number; groups: number; tabs: number }>;
 
 const TASK_FILTERS: Array<{ value: TaskFilter; label: string }> = [
@@ -86,6 +95,31 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   doing: 'Doing',
   done: 'Done',
 };
+
+const ACTIVE_TASK_ARCHIVE_MESSAGE =
+  'Todo/Doing 任务需保持在当前视图，无法归档';
+
+function isActiveTask(taskStatus: TaskStatus | null): boolean {
+  return taskStatus === 'todo' || taskStatus === 'doing';
+}
+
+function groupHasActiveTask(group: SavedGroup): boolean {
+  return (
+    isActiveTask(group.taskStatus) ||
+    group.tabs.some((tab) => isActiveTask(tab.taskStatus))
+  );
+}
+
+function sessionHasActiveTask(session: ManagedSession): boolean {
+  return (
+    isActiveTask(session.taskStatus) ||
+    session.items.some((item) =>
+      item.type === 'tab'
+        ? isActiveTask(item.tab.taskStatus)
+        : groupHasActiveTask(item.group),
+    )
+  );
+}
 
 function getManagedSessions(sessions: SavedSession[]): ManagedSession[] {
   return [...sessions]
@@ -143,7 +177,10 @@ function getSessionsForView(
         : item.group.archivedAt;
       return archiveView === 'archived' ? archivedAt !== null : archivedAt === null;
     });
-    return items.length > 0 ? [{ ...session, items }] : [];
+    return items.length > 0 ||
+      shouldKeepEmptyActiveSession(session.taskStatus, archiveView, 'all', true)
+      ? [{ ...session, items }]
+      : [];
   });
 }
 
@@ -279,11 +316,12 @@ function filterSessions(
   sessions: ManagedSession[],
   searchTerms: string[],
   taskFilter: TaskFilter,
+  archiveView: ArchiveView,
 ): ManagedSession[] {
   return sessions.flatMap((session) => {
     const sessionSearchText = normalizeSearchText(getSessionTitle(session));
     const sessionMatchesSearch =
-      searchTerms.length > 0 &&
+      searchTerms.length === 0 ||
       searchTerms.every((term) => sessionSearchText.includes(term));
     const sessionMatchesTask =
       taskFilter !== 'all' && session.taskStatus === taskFilter;
@@ -325,7 +363,15 @@ function filterSessions(
         : [];
     });
 
-    return items.length > 0 ? [{ ...session, items }] : [];
+    return items.length > 0 ||
+      shouldKeepEmptyActiveSession(
+        session.taskStatus,
+        archiveView,
+        taskFilter,
+        sessionMatchesSearch,
+      )
+      ? [{ ...session, items }]
+      : [];
   });
 }
 
@@ -334,6 +380,23 @@ function countVisibleSessionTabs(session: ManagedSession): number {
     (total, item) => total + (item.type === 'tab' ? 1 : item.group.tabs.length),
     0,
   );
+}
+
+function getTabTaskStatus(
+  sessions: ManagedSession[],
+  tabId: string,
+): TaskStatus | null | undefined {
+  for (const session of sessions) {
+    for (const item of session.items) {
+      if (item.type === 'tab') {
+        if (item.tab.id === tabId) return item.tab.taskStatus;
+      } else {
+        const tab = item.group.tabs.find((candidate) => candidate.id === tabId);
+        if (tab) return tab.taskStatus;
+      }
+    }
+  }
+  return undefined;
 }
 
 function openChromeUrl(event: MouseEvent<HTMLAnchorElement>, url: string) {
@@ -442,6 +505,7 @@ export default function BokPage() {
   const sessionTitleButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const tabTaskButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const tabTaskStatusRefs = useRef(new Map<string, HTMLSelectElement>());
+  const pendingTabTaskFocusRef = useRef<PendingTabTaskFocus | null>(null);
   const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const sessionMenuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const menuItemRefs = useRef(new Map<string, Array<HTMLButtonElement | undefined>>());
@@ -483,8 +547,8 @@ export default function BokPage() {
     [sessions, archiveView],
   );
   const visibleSessions = useMemo(
-    () => filterSessions(viewSessions, searchTerms, taskFilter),
-    [viewSessions, searchTerms, taskFilter],
+    () => filterSessions(viewSessions, searchTerms, taskFilter, archiveView),
+    [viewSessions, searchTerms, taskFilter, archiveView],
   );
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.id, session])),
@@ -600,6 +664,23 @@ export default function BokPage() {
         : (visibleSessions[0]?.id ?? ''),
     );
   }, [visibleSessions]);
+
+  useEffect(() => {
+    const pending = pendingTabTaskFocusRef.current;
+    if (!pending || changingTabId) return;
+    const currentStatus = getTabTaskStatus(sessions, pending.tabId);
+    if (!isPendingTabTaskFocusReady(currentStatus, pending.expectedStatus)) return;
+
+    pendingTabTaskFocusRef.current = null;
+    const target = pending.preferredControl === 'button'
+      ? tabTaskButtonRefs.current.get(pending.tabId)
+      : tabTaskStatusRefs.current.get(pending.tabId);
+    if (target?.isConnected && !target.disabled) {
+      target.focus({ preventScroll: true });
+    } else {
+      document.getElementById('saved-groups')?.focus({ preventScroll: true });
+    }
+  }, [changingTabId, sessions, visibleSessions]);
 
   useEffect(() => {
     if (!actionNotice || actionNotice.type === 'error' || actionNotice.persistent) return;
@@ -736,16 +817,12 @@ export default function BokPage() {
     setActionNotice({ type: 'error', message: `${action}失败：${detail}。请重试。` });
   }
 
+  function showActiveTaskArchiveNotice() {
+    setActionNotice({ type: 'error', message: ACTIVE_TASK_ARCHIVE_MESSAGE });
+  }
+
   function focusGroupTitleButton(groupId: string) {
     requestAnimationFrame(() => groupTitleButtonRefs.current.get(groupId)?.focus());
-  }
-
-  function focusTabTaskButton(tabId: string) {
-    window.setTimeout(() => tabTaskButtonRefs.current.get(tabId)?.focus(), 120);
-  }
-
-  function focusTabTaskStatus(tabId: string) {
-    window.setTimeout(() => tabTaskStatusRefs.current.get(tabId)?.focus(), 120);
   }
 
   function focusMenuTrigger(groupId: string) {
@@ -1218,8 +1295,12 @@ export default function BokPage() {
     status: TaskStatus | null,
   ) {
     if (changingTabId) return;
+    pendingTabTaskFocusRef.current = {
+      tabId: tab.id,
+      expectedStatus: status,
+      preferredControl: status === null ? 'button' : 'status',
+    };
     setChangingTabId(tab.id);
-    let changed = false;
 
     try {
       await runCommand({
@@ -1229,7 +1310,6 @@ export default function BokPage() {
         tabId: tab.id,
         status,
       });
-      changed = true;
       setActionNotice({
         type: 'success',
         message:
@@ -1238,17 +1318,14 @@ export default function BokPage() {
             : `已标记为 ${TASK_STATUS_LABELS[status]}`,
       });
     } catch (error) {
+      pendingTabTaskFocusRef.current = {
+        tabId: tab.id,
+        expectedStatus: tab.taskStatus,
+        preferredControl: tab.taskStatus === null ? 'button' : 'status',
+      };
       showCommandError('更新任务状态', error);
     } finally {
       setChangingTabId('');
-      if (changed) {
-        if (status === null) focusTabTaskButton(tab.id);
-        else focusTabTaskStatus(tab.id);
-      } else if (tab.taskStatus === null) {
-        focusTabTaskButton(tab.id);
-      } else {
-        focusTabTaskStatus(tab.id);
-      }
     }
   }
 
@@ -1991,6 +2068,7 @@ export default function BokPage() {
     const changing = changingSessionId === session.id;
     const opening = openingSessionId === session.id;
     const archived = session.archivedAt !== null;
+    const archiveBlocked = !archived && sessionHasActiveTask(session);
     const hasOnlyDirectTabs = session.items.length > 0 && !session.hasGroups;
     const hasArchivedTabs = session.items.some(
       (item) => item.type === 'tab' && item.tab.archivedAt !== null,
@@ -2162,8 +2240,12 @@ export default function BokPage() {
                 <button
                   type="button"
                   role="menuitem"
+                  aria-disabled={archiveBlocked || undefined}
                   ref={(element) => setSessionMenuItemRef(session.id, 3, element)}
-                  onClick={() => void toggleSessionArchived(session)}
+                  onClick={() => {
+                    if (archiveBlocked) showActiveTaskArchiveNotice();
+                    else void toggleSessionArchived(session);
+                  }}
                 >
                   <ArchiveIcon restore={archived} />
                   {archived ? '恢复到当前视图' : '归档保存记录'}
@@ -2501,6 +2583,8 @@ export default function BokPage() {
                 const GroupHeading = isMergedGroup ? 'h2' : 'h3';
                 const title = getGroupTitle(group);
                 const isTaskGroup = group.taskStatus !== null;
+                const archiveBlocked =
+                  group.archivedAt === null && groupHasActiveTask(originalGroup ?? group);
                 const pinMenuIndex = 2;
                 const archiveMenuIndex = 3;
                 const taskMenuStartIndex = 4;
@@ -2775,10 +2859,14 @@ export default function BokPage() {
                               <button
                                 type="button"
                                 role="menuitem"
+                                aria-disabled={archiveBlocked || undefined}
                                 ref={(element) =>
                                   setMenuItemRef(group.id, archiveMenuIndex, element)
                                 }
-                                onClick={() => void toggleArchived(group)}
+                                onClick={() => {
+                                  if (archiveBlocked) showActiveTaskArchiveNotice();
+                                  else void toggleArchived(group);
+                                }}
                               >
                                 <ArchiveIcon restore={group.archivedAt !== null} />
                                 {archiveActionLabel}

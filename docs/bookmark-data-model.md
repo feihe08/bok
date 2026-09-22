@@ -58,7 +58,7 @@ export interface SavedTab {
 | `directory` | `DirectoryPath \| null` | 唯一目录路径；`null` 表示用户尚未指定目录 |
 | `taskStatus` | `'todo' \| 'doing' \| 'done' \| null` | 标签页任务状态；`null` 表示普通标签页 |
 | `taskCompletedAt` | `number \| null` | 当前任务进入 `done` 的 Unix 毫秒时间戳；任务离开 `done` 或取消后为 `null` |
-| `archivedAt` | `number \| null` | 标签页级保留字段；当前归档状态只读取 Session 或标签组的 `archivedAt` |
+| `archivedAt` | `number \| null` | 独立标签的归档时间；组内标签由所在 Group 提供可见归档单元 |
 
 ## 标签约束
 
@@ -180,8 +180,8 @@ SavedSession
 每个 `SavedTab` 仍然拥有自己的唯一目录。`color` 只允许 Chrome 支持的九种标签组
 颜色。Session 和 Group 都拥有 `locked`、`pinned`、`restoredAt`、`archivedAt`、
 `taskStatus` 和 `taskCompletedAt`；Session 另有可编辑的 `title`。空标题在界面上
-回退为“X 个标签”。Session 的固定、归档、任务和锁定只修改 Session 本身，
-不批量改写子 Group。
+回退为“X 个标签”。Session 的固定、归档、任务和锁定不批量改写子 Group 的任务状态；
+子 Group 或标签进入 Todo/Doing 时会恢复遮蔽它的 Session，以保持可见。
 
 `locked: true` 不影响重命名、归档、固定、任务标记或打开。Session 锁定时
 不能删除整个 Session 或其独立标签；任一子 Group 锁定时也不允许删除整个
@@ -198,6 +198,11 @@ Session。Group 锁定时不能删除该组或组内标签，也不能组内去�
 默认 `locked: false`、`pinned: false`、`restoredAt: null`、`archivedAt: null`、
 `taskStatus: null`、`taskCompletedAt: null`。独立标签不会生成 Group，其 Session
 提供整体状态和操作。
+
+Todo/Doing 任务会清空目标及遮蔽它的上层容器的 `archivedAt`。Done 或取消任务
+会归档对应的最小可见单元：Session 归档 Session，Group 归档 Group，direct tab 归档该标签；
+但 Session 或 Group 的后代仍有 Todo/Doing 时，该容器保持未归档。
+组内标签只在 Group 自身及其他标签都不再是 Todo/Doing 时归档整组。
 
 只包含一个真实 Chrome Group 的 Session 可以在界面上视觉合并为一层，但这不会
 改变数据层级：Session 仍包含一个 group item，Session 命令和 Group 命令仍分别作用。
@@ -373,10 +378,12 @@ Group 颜色。`taskStatus` 只接受 `todo`、`doing`、`done` 或 `null`；
 
 ## 保存网页的归档与组内去重
 
-- 归档与恢复不会删除数据，也不改写标签页级的保留归档字段。
-- Session 和 Group 各自以自身的 `archivedAt` 作为归档状态唯一来源。保存页
+- 归档与恢复不会删除数据。
+- Session、Group 和 direct tab 各自以对应的 `archivedAt` 作为归档状态来源。组内标签由
+  Group 提供可见归档单元。保存页
   默认展示当前视图，归档视图展示已归档对象并提供恢复操作。
-- 手动归档不检查年龄、任务状态或固定状态。固定 Session 或 Group
+- 手动归档 Session 时检查自身和所有后代，归档 Group 时检查自身和组内标签；
+  任一对象仍是 Todo/Doing 时拒绝归档。固定 Session 或 Group
   手动归档时，同一次写入先设置 `pinned: false`，再写入 `archivedAt`。
   恢复会清空 `archivedAt` 并把当前时间写入
   `restoredAt`，不会修改 `createdAt` 或重新固定；再次手动归档保留 `restoredAt`。
