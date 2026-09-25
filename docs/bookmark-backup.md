@@ -203,3 +203,14 @@ Saved pages 导入只接受 schema v3。其他版本会在写入前整体拒绝�
 
 同时到达的请求共用一个后台任务，避免同一天并发写入。文件夹权限被 Chrome 撤销后，
 后台不会自行弹窗；用户需要在设置页通过明确操作重新授权。
+
+## 可选 Cloudflare 镜像
+
+配置 Worker URL 和访问令牌后，本地备份成功时会把 `device.json`、五份最新 JSON 和两份
+当前周包镜像到私有 Cloudflare R2 Bucket。上传使用原有相对路径并校验 SHA-256 和文件长度；
+远端按机器名称和认领代次分别保留最近 10 份本机、共享周包。
+
+Cloudflare 镜像是第二份副本，不替代本地文件夹。远端上传失败会单独记录并在后续备份时
+重试，不改变已经完成的本地备份状态。Worker URL 和访问令牌仅保存在本机
+`browser.storage.local`，不进入 `bok-settings.json` 或任何备份文件。当前不支持直接在 Bok
+中浏览或恢复 R2 文件；部署和安全边界见 [`docs/cloudflare-backup.md`](./cloudflare-backup.md)。

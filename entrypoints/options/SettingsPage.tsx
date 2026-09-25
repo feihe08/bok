@@ -23,6 +23,17 @@ import type {
   ImportDataResponse,
 } from '../../libs/backup/model';
 import {
+  CLOUDFLARE_BACKUP_SETTINGS_KEY,
+  CLOUDFLARE_BACKUP_STATE_KEY,
+  createCloudflareBackupSettings,
+  getCloudflareBackupSettings,
+  getCloudflareBackupState,
+  saveCloudflareBackupSettings,
+  testCloudflareBackupConnection,
+  type CloudflareBackupSettings,
+  type CloudflareBackupState,
+} from '../../libs/backup/cloudflare';
+import {
   isSavedPagesAutoArchivePeriod,
   type SavedPagesAutoArchivePeriod,
 } from '../../libs/saved-pages/model';
@@ -77,8 +88,11 @@ const EMPTY_BOOKMARK_FOLDER_SETTINGS: DefaultBookmarkFolderSettings = {
   options: [],
 };
 
-function formatBackupTime(timestamp: number | null): string {
-  if (timestamp == null) return '尚未成功备份';
+function formatBackupTime(
+  timestamp: number | null,
+  emptyLabel = '尚未成功备份',
+): string {
+  if (timestamp == null) return emptyLabel;
   return new Intl.DateTimeFormat('zh-CN', {
     year: 'numeric',
     month: '2-digit',
@@ -171,6 +185,14 @@ export default function SettingsPage() {
   const [aiModel, setAiModel] = useState('');
   const [aiPreference, setAiPreference] = useState('');
   const [aiSettingsError, setAiSettingsError] = useState('');
+  const [cloudflareBackupSettings, setCloudflareBackupSettings] =
+    useState<CloudflareBackupSettings | null>(null);
+  const [cloudflareBackupState, setCloudflareBackupState] =
+    useState<CloudflareBackupState | null>(null);
+  const [cloudflareSettingsLoaded, setCloudflareSettingsLoaded] = useState(false);
+  const [cloudflareWorkerUrl, setCloudflareWorkerUrl] = useState('');
+  const [cloudflareAccessToken, setCloudflareAccessToken] = useState('');
+  const [cloudflareSettingsError, setCloudflareSettingsError] = useState('');
   const [activeSection, setActiveSection] =
     useState<SettingsSection>(getSettingsSection);
   const [backupDeviceName, setBackupDeviceName] = useState('personal');
@@ -189,6 +211,8 @@ export default function SettingsPage() {
       canUseCodexBookmarkBridge,
       nextAutoArchivePeriod,
       nextBookmarkOrganizationAiSettings,
+      nextCloudflareBackupSettings,
+      nextCloudflareBackupState,
     ] =
       await Promise.all([
         getBookmarkBackupState(),
@@ -197,6 +221,8 @@ export default function SettingsPage() {
         browser.permissions.contains({ permissions: ['nativeMessaging'] }),
         getSavedPagesAutoArchivePeriod(),
         getBookmarkOrganizationAiSettings(),
+        getCloudflareBackupSettings(),
+        getCloudflareBackupState(),
       ]);
     const nextBookmarkFolderSettings = canReadBookmarks
       ? await getDefaultBookmarkFolderSettings()
@@ -215,6 +241,11 @@ export default function SettingsPage() {
     setAiApiKey(nextBookmarkOrganizationAiSettings?.apiKey ?? '');
     setAiModel(nextBookmarkOrganizationAiSettings?.model ?? '');
     setAiPreference(nextBookmarkOrganizationAiSettings?.preference ?? '');
+    setCloudflareBackupSettings(nextCloudflareBackupSettings);
+    setCloudflareBackupState(nextCloudflareBackupState);
+    setCloudflareSettingsLoaded(true);
+    setCloudflareWorkerUrl(nextCloudflareBackupSettings?.workerUrl ?? '');
+    setCloudflareAccessToken(nextCloudflareBackupSettings?.accessToken ?? '');
   }, []);
 
   useEffect(() => {
@@ -241,7 +272,9 @@ export default function SettingsPage() {
         areaName === 'local' &&
         (changes[BOOKMARK_BACKUP_STATE_KEY] ||
           changes[SAVED_PAGES_AUTO_ARCHIVE_PERIOD_KEY] ||
-          changes[BOOKMARK_ORGANIZATION_AI_SETTINGS_KEY])
+          changes[BOOKMARK_ORGANIZATION_AI_SETTINGS_KEY] ||
+          changes[CLOUDFLARE_BACKUP_SETTINGS_KEY] ||
+          changes[CLOUDFLARE_BACKUP_STATE_KEY])
       ) {
         void refresh();
       }
@@ -404,6 +437,76 @@ export default function SettingsPage() {
       });
     } catch (error) {
       setAiSettingsError(
+        `连接测试失败：${error instanceof Error ? error.message : '请检查配置后重试'}`,
+      );
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function saveCloudflareSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !cloudflareSettingsLoaded) return;
+
+    setBusy('cloudflare');
+    setNotice(null);
+    setCloudflareSettingsError('');
+    try {
+      const next = createCloudflareBackupSettings({
+        workerUrl: cloudflareWorkerUrl,
+        accessToken: cloudflareAccessToken,
+      });
+      await saveCloudflareBackupSettings(next, cloudflareBackupSettings);
+      setCloudflareBackupSettings(next);
+      setCloudflareWorkerUrl(next.workerUrl);
+      setCloudflareAccessToken(next.accessToken);
+      setNotice({
+        type: 'success',
+        message: 'Cloudflare 镜像配置已保存，正在后台上传最新备份。',
+      });
+      triggerForceBackup();
+    } catch (error) {
+      setCloudflareSettingsError(
+        error instanceof Error ? error.message : '无法保存 Cloudflare 镜像配置',
+      );
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function clearCloudflareSettings() {
+    if (busy || !cloudflareSettingsLoaded) return;
+
+    setBusy('cloudflare');
+    setNotice(null);
+    setCloudflareSettingsError('');
+    try {
+      await saveCloudflareBackupSettings(null, cloudflareBackupSettings);
+      setCloudflareBackupSettings(null);
+      setCloudflareBackupState(null);
+      setCloudflareWorkerUrl('');
+      setCloudflareAccessToken('');
+      setNotice({ type: 'success', message: 'Cloudflare 镜像配置已清除。' });
+    } catch (error) {
+      setCloudflareSettingsError(
+        error instanceof Error ? error.message : '无法清除 Cloudflare 镜像配置',
+      );
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function testCloudflareConnection() {
+    if (busy || !cloudflareBackupSettings) return;
+
+    setBusy('cloudflare-test');
+    setNotice(null);
+    setCloudflareSettingsError('');
+    try {
+      await testCloudflareBackupConnection();
+      setNotice({ type: 'success', message: 'Cloudflare Worker 连接测试成功。' });
+    } catch (error) {
+      setCloudflareSettingsError(
         `连接测试失败：${error instanceof Error ? error.message : '请检查配置后重试'}`,
       );
     } finally {
@@ -724,6 +827,11 @@ export default function SettingsPage() {
         aiApiKey !== bookmarkOrganizationAiSettings.apiKey ||
         aiModel !== bookmarkOrganizationAiSettings.model ||
         aiPreference !== bookmarkOrganizationAiSettings.preference;
+  const hasUnsavedCloudflareChanges =
+    cloudflareBackupSettings === null
+      ? Boolean(cloudflareWorkerUrl || cloudflareAccessToken)
+      : cloudflareWorkerUrl !== cloudflareBackupSettings.workerUrl ||
+        cloudflareAccessToken !== cloudflareBackupSettings.accessToken;
 
   return (
     <div className="settings-page">
@@ -797,7 +905,7 @@ export default function SettingsPage() {
         <main id="settings-content" className="settings-content" tabIndex={-1}>
           <header className="settings-header">
             <h1>设置</h1>
-            <p>管理机器名称、书签、Bok 已保存网页和本地备份。</p>
+            <p>管理机器名称、书签、Bok 已保存网页和备份。</p>
           </header>
 
           <section
@@ -1354,6 +1462,145 @@ export default function SettingsPage() {
           </section>
 
           <section
+            id="cloudflare-backup-settings"
+            className="settings-section"
+            aria-labelledby="cloudflare-backup-heading"
+          >
+            <div className="settings-section__heading">
+              <h2 id="cloudflare-backup-heading">Cloudflare 镜像</h2>
+              <p>可选地把已验证的本地备份复制到你自己的私有 R2 Bucket。</p>
+            </div>
+            <form
+              className="settings-ai-form"
+              noValidate
+              onSubmit={(event) => void saveCloudflareSettings(event)}
+            >
+              <dl className="settings-list">
+                <div className="settings-row">
+                  <dt>
+                    <label htmlFor="cloudflare-worker-url">Worker URL</label>
+                  </dt>
+                  <dd>
+                    <div className="settings-select-control">
+                      <input
+                        id="cloudflare-worker-url"
+                        className="settings-input settings-input--wide"
+                        type="url"
+                        inputMode="url"
+                        autoComplete="url"
+                        spellCheck={false}
+                        value={cloudflareWorkerUrl}
+                        disabled={Boolean(busy) || !cloudflareSettingsLoaded}
+                        aria-invalid={cloudflareSettingsError ? true : undefined}
+                        aria-describedby="cloudflare-worker-url-help"
+                        onChange={(event) => {
+                          setCloudflareWorkerUrl(event.currentTarget.value);
+                          setCloudflareSettingsError('');
+                        }}
+                      />
+                      <p id="cloudflare-worker-url-help">
+                        填写已部署的 HTTPS Worker 地址；Bok 会访问其 `/v1` 备份接口。
+                      </p>
+                    </div>
+                  </dd>
+                </div>
+                <div className="settings-row">
+                  <dt>
+                    <label htmlFor="cloudflare-access-token">访问令牌</label>
+                  </dt>
+                  <dd>
+                    <div className="settings-select-control">
+                      <input
+                        id="cloudflare-access-token"
+                        className="settings-input settings-input--wide"
+                        type="password"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={cloudflareAccessToken}
+                        disabled={Boolean(busy) || !cloudflareSettingsLoaded}
+                        aria-invalid={cloudflareSettingsError ? true : undefined}
+                        aria-describedby="cloudflare-access-token-help"
+                        onChange={(event) => {
+                          setCloudflareAccessToken(event.currentTarget.value);
+                          setCloudflareSettingsError('');
+                        }}
+                      />
+                      <p id="cloudflare-access-token-help">
+                        至少 32 个字符。以明文保存在当前 Chrome 资料，但不会进入任何备份文件。
+                      </p>
+                    </div>
+                  </dd>
+                </div>
+                <div className="settings-row">
+                  <dt>最近上传</dt>
+                  <dd>
+                    <div className="backup-time">
+                      <strong>
+                        {formatBackupTime(
+                          cloudflareBackupState?.lastSuccessfulUploadAt ?? null,
+                          '尚未成功上传',
+                        )}
+                      </strong>
+                      {(cloudflareBackupState?.lastUploadedFileCount ?? 0) > 0 && (
+                        <small>
+                          已验证并上传 {cloudflareBackupState?.lastUploadedFileCount} 个文件
+                        </small>
+                      )}
+                    </div>
+                  </dd>
+                </div>
+              </dl>
+              {cloudflareSettingsError && (
+                <p className="settings-field-error" role="alert">
+                  {cloudflareSettingsError}
+                </p>
+              )}
+              <div className="settings-ai-actions">
+                <button
+                  type="submit"
+                  className="secondary-button"
+                  disabled={Boolean(busy) || !cloudflareSettingsLoaded}
+                >
+                  {busy === 'cloudflare' ? '保存中…' : '保存配置'}
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={
+                    Boolean(busy) ||
+                    !cloudflareBackupSettings ||
+                    hasUnsavedCloudflareChanges
+                  }
+                  onClick={() => void testCloudflareConnection()}
+                >
+                  {busy === 'cloudflare-test' ? '测试中…' : '测试连接'}
+                </button>
+                {cloudflareBackupSettings && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={Boolean(busy)}
+                    onClick={() => void clearCloudflareSettings()}
+                  >
+                    清除配置
+                  </button>
+                )}
+              </div>
+              <p className="settings-ai-test-note">
+                保存后会上传最新本地备份。R2 Access Key 只保存在 Worker，不会交给 Bok。
+              </p>
+            </form>
+            {cloudflareBackupSettings && cloudflareBackupState?.lastError && (
+              <div className="settings-error" role="alert">
+                <div>
+                  <strong>Cloudflare 镜像尚未完成</strong>
+                  <p>{cloudflareBackupState.lastError}</p>
+                </div>
+              </div>
+            )}
+          </section>
+
+          <section
             id="import-settings"
             className="settings-section"
             aria-labelledby="import-heading"
@@ -1386,7 +1633,8 @@ export default function SettingsPage() {
           </section>
 
           <p className="settings-footnote">
-            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。备份文件仅写入你选择的本机文件夹。
+            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。默认只写入本机文件夹；配置
+            Cloudflare 镜像后，Bok 还会上传到你自己的私有 R2 Bucket。
           </p>
         </main>
       </div>

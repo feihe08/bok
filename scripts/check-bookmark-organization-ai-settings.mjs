@@ -124,4 +124,17 @@ assert.deepEqual(operations, [['remove', 'https://ai.example.com:8443/*']]);
 assert.equal(await ai.getBookmarkOrganizationAiSettings(), null);
 assert.equal(grantedOrigins.size, 0);
 
+await ai.saveBookmarkOrganizationAiSettings(first, null);
+await fakeBrowser.storage.local.set({
+  cloudflareBackupSettings: {
+    schemaVersion: 1,
+    workerUrl: 'https://api.example.com/backup',
+    accessToken: 'shared-origin-token-abcdefghijklmnopqrstuvwxyz',
+  },
+});
+operations.length = 0;
+await ai.saveBookmarkOrganizationAiSettings(null, first);
+assert.deepEqual(operations, []);
+assert.equal(grantedOrigins.has('https://api.example.com/*'), true);
+
 console.log('bookmark organization AI settings checks passed');

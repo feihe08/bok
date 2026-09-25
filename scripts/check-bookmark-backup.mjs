@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { fakeBrowser } from 'wxt/testing';
+import cloudflareWorker from '../workers/bok-cloud-backup/worker.mjs';
 
 class MemoryFile {
   constructor(contents = '') {
@@ -224,6 +225,7 @@ fakeBrowser.bookmarks.getSubTree = async () => [
 
 const settings = await import('../libs/saved-pages/settings.ts');
 const aiSettings = await import('../libs/bookmarks/organization-ai-settings.ts');
+const cloudflare = await import('../libs/backup/cloudflare.ts');
 const backup = await import('../libs/backup/backup.ts');
 
 await fakeBrowser.storage.local.set({
@@ -320,6 +322,103 @@ assert.deepEqual(
 );
 const firstDeviceWeeklyBytes = await readBytes(root, deviceWeekly);
 let firstSharedWeeklyBytes = await readBytes(root, sharedWeekly);
+
+const cloudflareToken = 'cloudflare-token-abcdefghijklmnopqrstuvwxyz';
+await fakeBrowser.storage.local.set({
+  [cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY]: {
+    schemaVersion: 1,
+    workerUrl: 'https://backup.example.com',
+    accessToken: cloudflareToken,
+  },
+});
+const cloudflareRequests = [];
+const cloudflareObjects = new Map();
+const cloudflareWorkerEnv = {
+  BACKUP_TOKEN: cloudflareToken,
+  BACKUPS: {
+    async put(key, value) {
+      const bytes = new Uint8Array(value);
+      cloudflareObjects.set(key, bytes);
+      return { key, size: bytes.length, etag: `etag-${key}` };
+    },
+    async list({ prefix }) {
+      return {
+        objects: [...cloudflareObjects.keys()]
+          .filter((key) => key.startsWith(prefix))
+          .map((key) => ({ key })),
+      };
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) {
+        cloudflareObjects.delete(key);
+      }
+    },
+  },
+};
+globalThis.fetch = async (url, init) => {
+  const requestUrl = String(url);
+  cloudflareRequests.push({ url: requestUrl, init });
+  return cloudflareWorker.fetch(new Request(requestUrl, init), cloudflareWorkerEnv);
+};
+const mirrored = await backup.runBookmarkBackup(true);
+assert.equal(mirrored.status, 'success');
+const cloudflareUploads = cloudflareRequests.filter(({ init }) => init.method === 'PUT');
+assert.deepEqual(
+  cloudflareUploads.map(({ url }) => url.split('/v1/objects/')[1]).sort(),
+  [
+    'devices/personal/bok-saved-pages.json',
+    'devices/personal/bok-settings.json',
+    'devices/personal/device.json',
+    mirrored.state.lastWeeklyBackupFileName,
+    'shared/bok-bookmark-archive.json',
+    'shared/bok-bookmarks.json',
+    'shared/bok-reading-list.json',
+    mirrored.state.lastSharedWeeklyBackupFileName,
+  ].sort(),
+);
+assert.ok(cloudflareUploads.every(({ init }) =>
+  init.headers.Authorization === `Bearer ${cloudflareToken}`));
+assert.ok(cloudflareUploads.every(({ init }) =>
+  init.headers['X-Bok-Size'] === String(new Uint8Array(init.body).length)));
+assert.equal(cloudflareObjects.size, 8);
+assert.equal(
+  JSON.stringify(JSON.parse(
+    await readText(root, 'devices/personal/bok-settings.json'),
+  )).includes(cloudflareToken),
+  false,
+);
+assert.equal((await cloudflare.getCloudflareBackupState()).lastUploadedFileCount, 8);
+
+globalThis.fetch = async () => new Response(null, { status: 503 });
+const localSuccessWithRemoteFailure = await backup.runBookmarkBackup(true);
+assert.equal(localSuccessWithRemoteFailure.status, 'success');
+assert.equal(localSuccessWithRemoteFailure.state.lastError, null);
+assert.match(
+  (await cloudflare.getCloudflareBackupState()).lastError ?? '',
+  /Cloudflare 远端镜像失败/,
+);
+
+const originalStorageGet = fakeBrowser.storage.local.get.bind(fakeBrowser.storage.local);
+let rejectCloudflareSettingsRead = true;
+fakeBrowser.storage.local.get = async (keys) => {
+  if (rejectCloudflareSettingsRead && keys === cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY) {
+    rejectCloudflareSettingsRead = false;
+    throw new Error('storage temporarily unavailable');
+  }
+  return originalStorageGet(keys);
+};
+const localSuccessWithCloudStateReadFailure = await backup.runBookmarkBackup(true);
+fakeBrowser.storage.local.get = originalStorageGet;
+assert.equal(localSuccessWithCloudStateReadFailure.status, 'success');
+assert.equal(localSuccessWithCloudStateReadFailure.state.lastError, null);
+assert.match(
+  (await cloudflare.getCloudflareBackupState()).lastError ?? '',
+  /Cloudflare 远端镜像失败/,
+);
+await fakeBrowser.storage.local.remove([
+  cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY,
+  cloudflare.CLOUDFLARE_BACKUP_STATE_KEY,
+]);
 
 const claimBeforeReuse = await readText(root, 'devices/personal/device.json');
 await backup.saveBackupDeviceName(' Personal ');

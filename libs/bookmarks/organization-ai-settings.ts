@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import { releaseOptionalOriginPermission } from '../optional-origin-permissions';
 
 export const BOOKMARK_ORGANIZATION_AI_SETTINGS_KEY =
   'bookmarkOrganizerAiSettings';
@@ -131,7 +132,10 @@ export async function saveBookmarkOrganizationAiSettings(
 
   if (next === null) {
     if (currentOrigin) {
-      const removed = await browser.permissions.remove({ origins: [currentOrigin] });
+      const removed = await releaseOptionalOriginPermission(
+        currentOrigin,
+        'bookmark-ai',
+      );
       if (!removed) throw new Error('无法移除原 Responses API 服务权限');
     }
     await browser.storage.local.remove(BOOKMARK_ORGANIZATION_AI_SETTINGS_KEY);
@@ -146,7 +150,10 @@ export async function saveBookmarkOrganizationAiSettings(
 
   try {
     if (currentOrigin && currentOrigin !== nextOrigin) {
-      const removed = await browser.permissions.remove({ origins: [currentOrigin] });
+      const removed = await releaseOptionalOriginPermission(
+        currentOrigin,
+        'bookmark-ai',
+      );
       if (!removed) throw new Error('无法移除原 Responses API 服务权限');
     }
     await browser.storage.local.set({
@@ -154,7 +161,9 @@ export async function saveBookmarkOrganizationAiSettings(
     });
   } catch (error) {
     if (currentOrigin !== nextOrigin) {
-      await browser.permissions.remove({ origins: [nextOrigin] }).catch(() => undefined);
+      await releaseOptionalOriginPermission(nextOrigin, 'bookmark-ai').catch(
+        () => undefined,
+      );
     }
     throw error;
   }

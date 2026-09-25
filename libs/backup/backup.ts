@@ -18,6 +18,13 @@ import type {
   BookmarkBackupResult,
   BookmarkBackupState,
 } from './model';
+import {
+  getCloudflareBackupSettings,
+  getCloudflareBackupState,
+  recordCloudflareBackupFailure,
+  runCloudflareBackup,
+  type CloudflareBackupFile,
+} from './cloudflare';
 
 export const BOOKMARK_BACKUP_STATE_KEY = 'bookmarkBackupState';
 export const BACKUP_DEVICE_NAME_KEY = 'backupDeviceName';
@@ -698,6 +705,66 @@ function relativeSharedPath(fileName: string): string {
   return `${SHARED_DIRECTORY_NAME}/${fileName}`;
 }
 
+async function readBackupFile(
+  root: BackupDirectoryHandle,
+  path: string,
+): Promise<CloudflareBackupFile> {
+  const parts = path.split('/');
+  const fileName = parts.pop();
+  if (!fileName || parts.some((part) => !part)) {
+    throw new Error('本地备份文件路径无效');
+  }
+  let directory = root;
+  for (const part of parts) {
+    directory = (await directory.getDirectoryHandle(part)) as BackupDirectoryHandle;
+  }
+  const file = await directory.getFileHandle(fileName);
+  return {
+    path,
+    bytes: new Uint8Array(await (await file.getFile()).arrayBuffer()),
+  };
+}
+
+async function mirrorCloudflareBackup(
+  root: BackupDirectoryHandle,
+  state: BookmarkBackupState,
+  force: boolean,
+  today: string,
+): Promise<void> {
+  try {
+    if (!(await getCloudflareBackupSettings())) return;
+    const remoteState = await getCloudflareBackupState();
+    if (
+      !force &&
+      remoteState.lastError === null &&
+      remoteState.lastSuccessfulUploadAt !== null &&
+      localDayKey(remoteState.lastSuccessfulUploadAt) === today
+    ) {
+      return;
+    }
+
+    const paths = [
+      relativeDevicePath(state.deviceName, DEVICE_CLAIM_FILE_NAME),
+      state.lastSavedPagesBackupFileName,
+      state.lastSettingsBackupFileName,
+      state.lastBackupFileName,
+      state.lastReadingListBackupFileName,
+      state.lastArchiveBackupFileName,
+      state.lastWeeklyBackupFileName,
+      state.lastSharedWeeklyBackupFileName,
+    ];
+    if (paths.some((path) => path === null)) {
+      throw new Error('本地备份状态不完整');
+    }
+    const files = await Promise.all(
+      paths.map((path) => readBackupFile(root, path as string)),
+    );
+    await runCloudflareBackup(files);
+  } catch (error) {
+    await recordCloudflareBackupFailure(error);
+  }
+}
+
 function weeklyFileName(
   prefix: string,
   identity: ClaimedBackupDirectories,
@@ -761,6 +828,7 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
       state.lastSuccessfulWeeklyBackupWeek === currentWeek &&
       state.lastSuccessfulSharedWeeklyBackupWeek === currentWeek
     ) {
+      await mirrorCloudflareBackup(directories.root, state, false, today);
       return { status: 'already-backed-up', state };
     }
 
@@ -923,6 +991,12 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
       lastError: null,
     };
     await writeBackupState(successfulState);
+    await mirrorCloudflareBackup(
+      directories.root,
+      successfulState,
+      force,
+      today,
+    );
     return { status: 'success', state: successfulState };
   } catch (error) {
     return failBackup(attemptedAt, error);
