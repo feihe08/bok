@@ -23,16 +23,16 @@ import type {
   ImportDataResponse,
 } from '../../libs/backup/model';
 import {
-  CLOUDFLARE_BACKUP_SETTINGS_KEY,
-  CLOUDFLARE_BACKUP_STATE_KEY,
-  createCloudflareBackupSettings,
-  getCloudflareBackupSettings,
-  getCloudflareBackupState,
-  saveCloudflareBackupSettings,
-  testCloudflareBackupConnection,
-  type CloudflareBackupSettings,
-  type CloudflareBackupState,
-} from '../../libs/backup/cloudflare';
+  R2_BACKUP_SETTINGS_KEY,
+  R2_BACKUP_STATE_KEY,
+  createR2BackupSettings,
+  getR2BackupSettings,
+  getR2BackupState,
+  saveR2BackupSettings,
+  testR2BackupConnection,
+  type R2BackupSettings,
+  type R2BackupState,
+} from '../../libs/backup/r2';
 import {
   isSavedPagesAutoArchivePeriod,
   type SavedPagesAutoArchivePeriod,
@@ -168,6 +168,7 @@ export default function SettingsPage() {
   const [noticeVisible, setNoticeVisible] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
   const deviceNameInputRef = useRef<HTMLInputElement>(null);
+  const r2EndpointInputRef = useRef<HTMLInputElement>(null);
   const deviceNameEditButtonRef = useRef<HTMLButtonElement>(null);
   const { theme: activeTheme, toggleTheme } = useBokTheme({
     forceBackupOnWrite: true,
@@ -185,14 +186,16 @@ export default function SettingsPage() {
   const [aiModel, setAiModel] = useState('');
   const [aiPreference, setAiPreference] = useState('');
   const [aiSettingsError, setAiSettingsError] = useState('');
-  const [cloudflareBackupSettings, setCloudflareBackupSettings] =
-    useState<CloudflareBackupSettings | null>(null);
-  const [cloudflareBackupState, setCloudflareBackupState] =
-    useState<CloudflareBackupState | null>(null);
-  const [cloudflareSettingsLoaded, setCloudflareSettingsLoaded] = useState(false);
-  const [cloudflareWorkerUrl, setCloudflareWorkerUrl] = useState('');
-  const [cloudflareAccessToken, setCloudflareAccessToken] = useState('');
-  const [cloudflareSettingsError, setCloudflareSettingsError] = useState('');
+  const [r2BackupSettings, setR2BackupSettings] =
+    useState<R2BackupSettings | null>(null);
+  const [r2BackupState, setR2BackupState] =
+    useState<R2BackupState | null>(null);
+  const [r2SettingsLoaded, setR2SettingsLoaded] = useState(false);
+  const [r2Endpoint, setR2Endpoint] = useState('');
+  const [r2SecretAccessKey, setR2SecretAccessKey] = useState('');
+  const [r2Bucket, setR2Bucket] = useState('');
+  const [r2AccessKeyId, setR2AccessKeyId] = useState('');
+  const [r2SettingsError, setR2SettingsError] = useState('');
   const [activeSection, setActiveSection] =
     useState<SettingsSection>(getSettingsSection);
   const [backupDeviceName, setBackupDeviceName] = useState('personal');
@@ -211,8 +214,8 @@ export default function SettingsPage() {
       canUseCodexBookmarkBridge,
       nextAutoArchivePeriod,
       nextBookmarkOrganizationAiSettings,
-      nextCloudflareBackupSettings,
-      nextCloudflareBackupState,
+      nextR2BackupSettings,
+      nextR2BackupState,
     ] =
       await Promise.all([
         getBookmarkBackupState(),
@@ -221,8 +224,8 @@ export default function SettingsPage() {
         browser.permissions.contains({ permissions: ['nativeMessaging'] }),
         getSavedPagesAutoArchivePeriod(),
         getBookmarkOrganizationAiSettings(),
-        getCloudflareBackupSettings(),
-        getCloudflareBackupState(),
+        getR2BackupSettings(),
+        getR2BackupState(),
       ]);
     const nextBookmarkFolderSettings = canReadBookmarks
       ? await getDefaultBookmarkFolderSettings()
@@ -241,11 +244,13 @@ export default function SettingsPage() {
     setAiApiKey(nextBookmarkOrganizationAiSettings?.apiKey ?? '');
     setAiModel(nextBookmarkOrganizationAiSettings?.model ?? '');
     setAiPreference(nextBookmarkOrganizationAiSettings?.preference ?? '');
-    setCloudflareBackupSettings(nextCloudflareBackupSettings);
-    setCloudflareBackupState(nextCloudflareBackupState);
-    setCloudflareSettingsLoaded(true);
-    setCloudflareWorkerUrl(nextCloudflareBackupSettings?.workerUrl ?? '');
-    setCloudflareAccessToken(nextCloudflareBackupSettings?.accessToken ?? '');
+    setR2BackupSettings(nextR2BackupSettings);
+    setR2BackupState(nextR2BackupState);
+    setR2SettingsLoaded(true);
+    setR2Endpoint(nextR2BackupSettings?.endpoint ?? '');
+    setR2SecretAccessKey(nextR2BackupSettings?.secretAccessKey ?? '');
+    setR2Bucket(nextR2BackupSettings?.bucket ?? '');
+    setR2AccessKeyId(nextR2BackupSettings?.accessKeyId ?? '');
   }, []);
 
   useEffect(() => {
@@ -273,8 +278,8 @@ export default function SettingsPage() {
         (changes[BOOKMARK_BACKUP_STATE_KEY] ||
           changes[SAVED_PAGES_AUTO_ARCHIVE_PERIOD_KEY] ||
           changes[BOOKMARK_ORGANIZATION_AI_SETTINGS_KEY] ||
-          changes[CLOUDFLARE_BACKUP_SETTINGS_KEY] ||
-          changes[CLOUDFLARE_BACKUP_STATE_KEY])
+          changes[R2_BACKUP_SETTINGS_KEY] ||
+          changes[R2_BACKUP_STATE_KEY])
       ) {
         void refresh();
       }
@@ -444,69 +449,77 @@ export default function SettingsPage() {
     }
   }
 
-  async function saveCloudflareSettings(event: FormEvent<HTMLFormElement>) {
+  async function saveR2Settings(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !cloudflareSettingsLoaded) return;
+    if (busy || !r2SettingsLoaded) return;
 
-    setBusy('cloudflare');
+    setBusy('r2');
     setNotice(null);
-    setCloudflareSettingsError('');
+    setR2SettingsError('');
     try {
-      const next = createCloudflareBackupSettings({
-        workerUrl: cloudflareWorkerUrl,
-        accessToken: cloudflareAccessToken,
+      const next = createR2BackupSettings({
+        endpoint: r2Endpoint,
+        secretAccessKey: r2SecretAccessKey,
+        bucket: r2Bucket,
+        accessKeyId: r2AccessKeyId,
       });
-      await saveCloudflareBackupSettings(next, cloudflareBackupSettings);
-      setCloudflareBackupSettings(next);
-      setCloudflareWorkerUrl(next.workerUrl);
-      setCloudflareAccessToken(next.accessToken);
+      await saveR2BackupSettings(next, r2BackupSettings);
+      setR2BackupSettings(next);
+      setR2Endpoint(next.endpoint);
+      setR2SecretAccessKey(next.secretAccessKey);
+      setR2Bucket(next.bucket);
+      setR2AccessKeyId(next.accessKeyId);
       setNotice({
         type: 'success',
-        message: 'Cloudflare 镜像配置已保存，正在后台上传最新备份。',
+        message: 'R2 备份配置已保存，正在后台上传最新备份。',
       });
       triggerForceBackup();
     } catch (error) {
-      setCloudflareSettingsError(
-        error instanceof Error ? error.message : '无法保存 Cloudflare 镜像配置',
+      setR2SettingsError(
+        error instanceof Error ? error.message : '无法保存 R2 备份配置',
+      );
+      requestAnimationFrame(() => r2EndpointInputRef.current?.focus());
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function clearR2Settings() {
+    if (busy || !r2SettingsLoaded) return;
+
+    setBusy('r2');
+    setNotice(null);
+    setR2SettingsError('');
+    try {
+      await saveR2BackupSettings(null, r2BackupSettings);
+      setR2BackupSettings(null);
+      setR2BackupState(null);
+      setR2Endpoint('');
+      setR2SecretAccessKey('');
+      setR2Bucket('');
+      setR2AccessKeyId('');
+      setNotice({ type: 'success', message: 'R2 备份配置已清除，云端文件保留。' });
+      triggerForceBackup();
+    } catch (error) {
+      setR2SettingsError(
+        error instanceof Error ? error.message : '无法清除 R2 备份配置',
       );
     } finally {
       setBusy('');
     }
   }
 
-  async function clearCloudflareSettings() {
-    if (busy || !cloudflareSettingsLoaded) return;
+  async function testR2Connection() {
+    if (busy || !r2BackupSettings) return;
 
-    setBusy('cloudflare');
+    setBusy('r2-test');
     setNotice(null);
-    setCloudflareSettingsError('');
+    setR2SettingsError('');
     try {
-      await saveCloudflareBackupSettings(null, cloudflareBackupSettings);
-      setCloudflareBackupSettings(null);
-      setCloudflareBackupState(null);
-      setCloudflareWorkerUrl('');
-      setCloudflareAccessToken('');
-      setNotice({ type: 'success', message: 'Cloudflare 镜像配置已清除。' });
+      await testR2BackupConnection();
+      setNotice({ type: 'success', message: 'R2 连接测试成功；完整备份结果请查看最近完整备份。' });
     } catch (error) {
-      setCloudflareSettingsError(
-        error instanceof Error ? error.message : '无法清除 Cloudflare 镜像配置',
-      );
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function testCloudflareConnection() {
-    if (busy || !cloudflareBackupSettings) return;
-
-    setBusy('cloudflare-test');
-    setNotice(null);
-    setCloudflareSettingsError('');
-    try {
-      await testCloudflareBackupConnection();
-      setNotice({ type: 'success', message: 'Cloudflare Worker 连接测试成功。' });
-    } catch (error) {
-      setCloudflareSettingsError(
+      setR2SettingsError(
         `连接测试失败：${error instanceof Error ? error.message : '请检查配置后重试'}`,
       );
     } finally {
@@ -582,14 +595,14 @@ export default function SettingsPage() {
       setState(nextState);
       finishEditingBackupDeviceName(nextState.deviceName);
       setNotice({ type: 'success', message: '机器名称已保存。' });
-      if (directoryPermission === 'granted' && bookmarksPermission) {
+      if (bookmarksPermission) {
         triggerForceBackup();
       }
     } catch (error) {
       if (isBackupDeviceNameConflict(error)) {
         setCanTakeOverBackupDeviceName(true);
         setBackupDeviceNameError(
-          '这个名称已被其他电脑使用。请更换名称，或重新绑定此名称。',
+          '本地文件夹中的名称已被其他电脑使用。请更换名称，或重新绑定本地名称。',
         );
       } else {
         setBackupDeviceNameError(
@@ -606,7 +619,7 @@ export default function SettingsPage() {
     if (busy || !canTakeOverBackupDeviceName) return;
     if (
       !window.confirm(
-        `重新绑定“${backupDeviceName}”后，旧安装将不能再使用此名称。继续？`,
+        `重新绑定本地文件夹中的“${backupDeviceName}”后，旧安装将不能再写入该本地目录。此操作不接管 R2 名称。继续？`,
       )
     ) {
       focusBackupDeviceNameInput();
@@ -635,21 +648,31 @@ export default function SettingsPage() {
   }
 
   async function executeBackupNow() {
-    const permission = await requestBookmarkBackupDirectoryPermission();
-    if (permission !== 'granted') {
-      throw new Error('请允许 Bok 写入备份文件夹');
+    const permission = await getBookmarkBackupDirectoryPermission().catch(() => 'missing');
+    if (permission === 'prompt') {
+      await requestBookmarkBackupDirectoryPermission().catch(() => undefined);
     }
     const response = (await browser.runtime.sendMessage({
       type: 'bok/bookmark-backup',
       force: true,
     })) as BookmarkBackupResponse;
     if (!response?.ok) throw new Error(response?.error || '后台没有返回备份结果');
-    if (response.result.status === 'failed') {
-      throw new Error(response.result.state.lastError || '备份失败');
-    }
+    const result = response.result;
+    const destinations = [
+      { name: '本地文件夹', result: result.local },
+      { name: 'R2', result: result.r2 },
+    ];
+    const message = destinations
+      .filter((destination) => destination.result && destination.result.status !== 'not-configured')
+      .map((destination) => {
+        const target = destination.result!;
+        if (target.status === 'failed') return `${destination.name}备份失败：${target.error || '请重试'}`;
+        return `${destination.name}备份已完成`;
+      })
+      .join('；');
     setNotice({
-      type: 'success',
-      message: '五份最新备份已更新；本机和共享每周历史包已按规则处理。',
+      type: result.status === 'failed' ? 'error' : 'success',
+      message: message || result.state.lastError || (result.status === 'failed' ? '备份失败，请重试。' : '备份已完成。'),
     });
     await refresh();
   }
@@ -706,7 +729,7 @@ export default function SettingsPage() {
       setBookmarksPermission(granted);
       if (!granted) throw new Error('未允许读取书签，自动备份不会执行');
       setNotice({ type: 'success', message: '已允许 Bok 读取书签栏。' });
-      if (directoryPermission === 'granted') await executeBackupNow();
+      if (state?.directoryName || r2BackupSettings) await executeBackupNow();
     } catch (error) {
       setNotice({
         type: 'error',
@@ -827,11 +850,13 @@ export default function SettingsPage() {
         aiApiKey !== bookmarkOrganizationAiSettings.apiKey ||
         aiModel !== bookmarkOrganizationAiSettings.model ||
         aiPreference !== bookmarkOrganizationAiSettings.preference;
-  const hasUnsavedCloudflareChanges =
-    cloudflareBackupSettings === null
-      ? Boolean(cloudflareWorkerUrl || cloudflareAccessToken)
-      : cloudflareWorkerUrl !== cloudflareBackupSettings.workerUrl ||
-        cloudflareAccessToken !== cloudflareBackupSettings.accessToken;
+  const hasUnsavedR2Changes =
+    r2BackupSettings === null
+      ? Boolean(r2Endpoint || r2Bucket || r2AccessKeyId || r2SecretAccessKey)
+      : r2Endpoint !== r2BackupSettings.endpoint ||
+        r2SecretAccessKey !== r2BackupSettings.secretAccessKey ||
+        r2Bucket !== r2BackupSettings.bucket ||
+        r2AccessKeyId !== r2BackupSettings.accessKeyId;
 
   return (
     <div className="settings-page">
@@ -976,7 +1001,7 @@ export default function SettingsPage() {
                             disabled={Boolean(busy)}
                             onClick={() => void takeOverDeviceName()}
                           >
-                            重新绑定此名称
+                            重新绑定本地名称
                           </button>
                         )}
                       </div>
@@ -1393,7 +1418,7 @@ export default function SettingsPage() {
                   disabled={
                     Boolean(busy) ||
                     !bookmarksPermission ||
-                    !state?.directoryName
+                    (!state?.directoryName && !r2BackupSettings)
                   }
                   onClick={() => void runBackupNow()}
                 >
@@ -1462,139 +1487,190 @@ export default function SettingsPage() {
           </section>
 
           <section
-            id="cloudflare-backup-settings"
+            id="r2-backup-settings"
             className="settings-section"
-            aria-labelledby="cloudflare-backup-heading"
+            aria-labelledby="r2-backup-heading"
           >
             <div className="settings-section__heading">
-              <h2 id="cloudflare-backup-heading">Cloudflare 镜像</h2>
-              <p>可选地把已验证的本地备份复制到你自己的私有 R2 Bucket。</p>
+              <h2 id="r2-backup-heading">R2 备份</h2>
+              <p>备份到你自己的私有 R2 Bucket；可单独使用，也可与本地文件夹同时使用。</p>
             </div>
             <form
               className="settings-ai-form"
               noValidate
-              onSubmit={(event) => void saveCloudflareSettings(event)}
+              onSubmit={(event) => void saveR2Settings(event)}
             >
               <dl className="settings-list">
                 <div className="settings-row">
-                  <dt>
-                    <label htmlFor="cloudflare-worker-url">Worker URL</label>
-                  </dt>
+                  <dt><label htmlFor="r2-endpoint">R2 Endpoint</label></dt>
                   <dd>
                     <div className="settings-select-control">
                       <input
-                        id="cloudflare-worker-url"
+                        id="r2-endpoint"
+                        ref={r2EndpointInputRef}
+                        name="r2-endpoint"
                         className="settings-input settings-input--wide"
                         type="url"
-                        inputMode="url"
-                        autoComplete="url"
+                        autoComplete="off"
                         spellCheck={false}
-                        value={cloudflareWorkerUrl}
-                        disabled={Boolean(busy) || !cloudflareSettingsLoaded}
-                        aria-invalid={cloudflareSettingsError ? true : undefined}
-                        aria-describedby="cloudflare-worker-url-help"
+                        value={r2Endpoint}
+                        disabled={Boolean(busy) || !r2SettingsLoaded}
+                        aria-invalid={r2SettingsError ? true : undefined}
+                        aria-describedby={`r2-endpoint-help${r2SettingsError ? ' r2-settings-error' : ''}`}
                         onChange={(event) => {
-                          setCloudflareWorkerUrl(event.currentTarget.value);
-                          setCloudflareSettingsError('');
+                          setR2Endpoint(event.currentTarget.value);
+                          setR2SettingsError('');
                         }}
                       />
-                      <p id="cloudflare-worker-url-help">
-                        填写已部署的 HTTPS Worker 地址；Bok 会访问其 `/v1` 备份接口。
-                      </p>
+                      <p id="r2-endpoint-help">填写 R2 的 S3 API HTTPS 地址，不含 Bucket 路径。</p>
                     </div>
                   </dd>
                 </div>
                 <div className="settings-row">
-                  <dt>
-                    <label htmlFor="cloudflare-access-token">访问令牌</label>
-                  </dt>
+                  <dt><label htmlFor="r2-bucket">Bucket</label></dt>
                   <dd>
                     <div className="settings-select-control">
                       <input
-                        id="cloudflare-access-token"
+                        id="r2-bucket"
+                        name="r2-bucket"
+                        className="settings-input settings-input--wide"
+                        type="text"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={r2Bucket}
+                        disabled={Boolean(busy) || !r2SettingsLoaded}
+                        aria-invalid={r2SettingsError ? true : undefined}
+                        aria-describedby={`r2-bucket-help${r2SettingsError ? ' r2-settings-error' : ''}`}
+                        onChange={(event) => {
+                          setR2Bucket(event.currentTarget.value);
+                          setR2SettingsError('');
+                        }}
+                      />
+                      <p id="r2-bucket-help">填写已创建的私有 Bucket 名称。</p>
+                    </div>
+                  </dd>
+                </div>
+                <div className="settings-row">
+                  <dt><label htmlFor="r2-access-key-id">Access Key ID</label></dt>
+                  <dd>
+                    <div className="settings-select-control">
+                      <input
+                        id="r2-access-key-id"
+                        name="r2-access-key-id"
+                        className="settings-input settings-input--wide"
+                        type="text"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={r2AccessKeyId}
+                        disabled={Boolean(busy) || !r2SettingsLoaded}
+                        aria-invalid={r2SettingsError ? true : undefined}
+                        aria-describedby={`r2-access-key-id-help${r2SettingsError ? ' r2-settings-error' : ''}`}
+                        onChange={(event) => {
+                          setR2AccessKeyId(event.currentTarget.value);
+                          setR2SettingsError('');
+                        }}
+                      />
+                      <p id="r2-access-key-id-help">使用仅授权此 Bucket 的对象读写凭据。</p>
+                    </div>
+                  </dd>
+                </div>
+                <div className="settings-row">
+                  <dt><label htmlFor="r2-secret-access-key">Secret Access Key</label></dt>
+                  <dd>
+                    <div className="settings-select-control">
+                      <input
+                        id="r2-secret-access-key"
+                        name="r2-secret-access-key"
                         className="settings-input settings-input--wide"
                         type="password"
                         autoComplete="off"
                         spellCheck={false}
-                        value={cloudflareAccessToken}
-                        disabled={Boolean(busy) || !cloudflareSettingsLoaded}
-                        aria-invalid={cloudflareSettingsError ? true : undefined}
-                        aria-describedby="cloudflare-access-token-help"
+                        value={r2SecretAccessKey}
+                        disabled={Boolean(busy) || !r2SettingsLoaded}
+                        aria-invalid={r2SettingsError ? true : undefined}
+                        aria-describedby={`r2-secret-access-key-help${r2SettingsError ? ' r2-settings-error' : ''}`}
                         onChange={(event) => {
-                          setCloudflareAccessToken(event.currentTarget.value);
-                          setCloudflareSettingsError('');
+                          setR2SecretAccessKey(event.currentTarget.value);
+                          setR2SettingsError('');
                         }}
                       />
-                      <p id="cloudflare-access-token-help">
-                        至少 32 个字符。以明文保存在当前 Chrome 资料，但不会进入任何备份文件。
-                      </p>
+                      <p id="r2-secret-access-key-help">凭据以明文保存在当前 Chrome 资料，不进入任何备份文件。</p>
                     </div>
                   </dd>
                 </div>
                 <div className="settings-row">
-                  <dt>最近上传</dt>
+                  <dt>最近完整备份</dt>
                   <dd>
                     <div className="backup-time">
                       <strong>
                         {formatBackupTime(
-                          cloudflareBackupState?.lastSuccessfulUploadAt ?? null,
-                          '尚未成功上传',
+                          r2BackupState?.lastSuccessfulBackupAt ?? null,
+                          '尚未完成完整备份',
                         )}
                       </strong>
-                      {(cloudflareBackupState?.lastUploadedFileCount ?? 0) > 0 && (
+                      {(r2BackupState?.lastUploadedFileCount ?? 0) > 0 && (
                         <small>
-                          已验证并上传 {cloudflareBackupState?.lastUploadedFileCount} 个文件
+                          已验证并上传 {r2BackupState?.lastUploadedFileCount} 个文件
                         </small>
                       )}
                     </div>
                   </dd>
                 </div>
               </dl>
-              {cloudflareSettingsError && (
-                <p className="settings-field-error" role="alert">
-                  {cloudflareSettingsError}
+              {r2SettingsError && (
+                <p id="r2-settings-error" className="settings-field-error" role="alert">
+                  {r2SettingsError}
                 </p>
               )}
               <div className="settings-ai-actions">
                 <button
                   type="submit"
                   className="secondary-button"
-                  disabled={Boolean(busy) || !cloudflareSettingsLoaded}
+                  disabled={Boolean(busy) || !r2SettingsLoaded}
                 >
-                  {busy === 'cloudflare' ? '保存中…' : '保存配置'}
+                  {busy === 'r2' ? '保存中…' : '保存配置'}
                 </button>
                 <button
                   type="button"
                   className="secondary-button"
                   disabled={
                     Boolean(busy) ||
-                    !cloudflareBackupSettings ||
-                    hasUnsavedCloudflareChanges
+                    !r2BackupSettings ||
+                    hasUnsavedR2Changes
                   }
-                  onClick={() => void testCloudflareConnection()}
+                  onClick={() => void testR2Connection()}
                 >
-                  {busy === 'cloudflare-test' ? '测试中…' : '测试连接'}
+                  {busy === 'r2-test' ? '测试中…' : '测试连接'}
                 </button>
-                {cloudflareBackupSettings && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={Boolean(busy) || !bookmarksPermission || !r2BackupSettings || hasUnsavedR2Changes}
+                  onClick={() => void runBackupNow()}
+                >
+                  {busy === 'backup' ? '备份中…' : '立即备份'}
+                </button>
+                {r2BackupSettings && (
                   <button
                     type="button"
                     className="secondary-button"
                     disabled={Boolean(busy)}
-                    onClick={() => void clearCloudflareSettings()}
+                    onClick={() => void clearR2Settings()}
                   >
                     清除配置
                   </button>
                 )}
               </div>
               <p className="settings-ai-test-note">
-                保存后会上传最新本地备份。R2 Access Key 只保存在 Worker，不会交给 Bok。
+                保存后会立即尝试所有已配置的备份位置，任一位置失败不影响其他位置。
+                旧 Worker 配置保留但已停用，请重新填写 R2 凭据。R2 机器名称被占用时，请更换机器名称。
               </p>
             </form>
-            {cloudflareBackupSettings && cloudflareBackupState?.lastError && (
+            {r2BackupSettings && r2BackupState?.lastError && (
               <div className="settings-error" role="alert">
                 <div>
-                  <strong>Cloudflare 镜像尚未完成</strong>
-                  <p>{cloudflareBackupState.lastError}</p>
+                  <strong>R2 备份尚未完成</strong>
+                  <p>{r2BackupState.lastError}</p>
                 </div>
               </div>
             )}
@@ -1633,8 +1709,7 @@ export default function SettingsPage() {
           </section>
 
           <p className="settings-footnote">
-            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。默认只写入本机文件夹；配置
-            Cloudflare 镜像后，Bok 还会上传到你自己的私有 R2 Bucket。
+            Chrome 只向 Bok 提供文件夹名称，不会显示完整路径。可选择本地文件夹、私有 R2 Bucket，或同时使用两者。
           </p>
         </main>
       </div>

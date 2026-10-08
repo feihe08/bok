@@ -19,16 +19,20 @@ import type {
   BookmarkBackupState,
 } from './model';
 import {
-  getCloudflareBackupSettings,
-  getCloudflareBackupState,
-  recordCloudflareBackupFailure,
-  runCloudflareBackup,
-  type CloudflareBackupFile,
-} from './cloudflare';
+  createR2Client,
+  R2BackupError,
+  getR2BackupSettings,
+  getR2BackupState,
+  saveR2BackupState,
+  recordR2BackupFailure,
+  type R2BackupSettings,
+} from './r2';
+import type { BackupDestinationResult } from './model';
 
 export const BOOKMARK_BACKUP_STATE_KEY = 'bookmarkBackupState';
 export const BACKUP_DEVICE_NAME_KEY = 'backupDeviceName';
 export const BACKUP_DEVICE_CLAIM_ID_KEY = 'backupDeviceClaimId';
+export const R2_DEVICE_CLAIM_ID_KEY = 'r2BackupDeviceClaimId';
 
 const DEFAULT_BACKUP_DEVICE_NAME = 'personal';
 const BACKUP_DEVICE_NAME_PATTERN = /^[a-z0-9_-]{1,32}$/;
@@ -333,6 +337,10 @@ async function readStoredDeviceIdentity(): Promise<{
 }
 
 async function ensureStoredDeviceIdentity(): Promise<BackupDeviceIdentity> {
+  return navigator.locks.request('bok-backup-device-identity', createStoredDeviceIdentity);
+}
+
+async function createStoredDeviceIdentity(): Promise<BackupDeviceIdentity> {
   const stored = await readStoredDeviceIdentity();
   if (stored.claimId) return stored as BackupDeviceIdentity;
   const identity = {
@@ -668,12 +676,36 @@ async function requireWritableBackupDirectory(): Promise<BackupDirectoryHandle> 
 export async function writeBookmarkArchiveBackup(
   store: BookmarkArchiveStore,
 ): Promise<void> {
-  const directories = await requireClaimedBackupDirectories();
-  return writeArchiveBackupContents(
-    directories.root,
-    directories,
-    exportBookmarkArchiveJson(store),
-  );
+  return navigator.locks.request('bok-backup-files', async () => {
+    const contents = exportBookmarkArchiveJson(store);
+    const local = (async () => {
+      if (!(await getBackupDirectoryHandle())) return false;
+      const directories = await requireClaimedBackupDirectories();
+      await writeArchiveBackupContents(directories.root, directories, contents);
+      return true;
+    })();
+    const remote = (async () => {
+      const settings = await getR2BackupSettings();
+      if (!settings) return false;
+      try {
+        const identity = await ensureR2DeviceIdentity();
+        const client = createR2Client(settings);
+        await requireR2Claim(client, identity);
+        await assertR2Identity(client, identity);
+        await client.put(relativeSharedPath(BOOKMARK_ARCHIVE_BACKUP_FILE_NAME), encodeBackup(contents));
+        return true;
+      } catch (error) {
+        await recordR2BackupFailure(settings, error);
+        throw error;
+      }
+    })();
+    const results = await Promise.allSettled([local, remote]);
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    if (!results.some((result) => result.status === 'fulfilled' && result.value)) {
+      throw new Error('请先配置本地文件夹或 R2 备份');
+    }
+  });
 }
 
 function writeArchiveBackupContents(
@@ -705,69 +737,9 @@ function relativeSharedPath(fileName: string): string {
   return `${SHARED_DIRECTORY_NAME}/${fileName}`;
 }
 
-async function readBackupFile(
-  root: BackupDirectoryHandle,
-  path: string,
-): Promise<CloudflareBackupFile> {
-  const parts = path.split('/');
-  const fileName = parts.pop();
-  if (!fileName || parts.some((part) => !part)) {
-    throw new Error('本地备份文件路径无效');
-  }
-  let directory = root;
-  for (const part of parts) {
-    directory = (await directory.getDirectoryHandle(part)) as BackupDirectoryHandle;
-  }
-  const file = await directory.getFileHandle(fileName);
-  return {
-    path,
-    bytes: new Uint8Array(await (await file.getFile()).arrayBuffer()),
-  };
-}
-
-async function mirrorCloudflareBackup(
-  root: BackupDirectoryHandle,
-  state: BookmarkBackupState,
-  force: boolean,
-  today: string,
-): Promise<void> {
-  try {
-    if (!(await getCloudflareBackupSettings())) return;
-    const remoteState = await getCloudflareBackupState();
-    if (
-      !force &&
-      remoteState.lastError === null &&
-      remoteState.lastSuccessfulUploadAt !== null &&
-      localDayKey(remoteState.lastSuccessfulUploadAt) === today
-    ) {
-      return;
-    }
-
-    const paths = [
-      relativeDevicePath(state.deviceName, DEVICE_CLAIM_FILE_NAME),
-      state.lastSavedPagesBackupFileName,
-      state.lastSettingsBackupFileName,
-      state.lastBackupFileName,
-      state.lastReadingListBackupFileName,
-      state.lastArchiveBackupFileName,
-      state.lastWeeklyBackupFileName,
-      state.lastSharedWeeklyBackupFileName,
-    ];
-    if (paths.some((path) => path === null)) {
-      throw new Error('本地备份状态不完整');
-    }
-    const files = await Promise.all(
-      paths.map((path) => readBackupFile(root, path as string)),
-    );
-    await runCloudflareBackup(files);
-  } catch (error) {
-    await recordCloudflareBackupFailure(error);
-  }
-}
-
 function weeklyFileName(
   prefix: string,
-  identity: ClaimedBackupDirectories,
+  identity: BackupDeviceIdentity & { generation: string },
   day: string,
 ): string {
   return `${prefix}${identity.deviceName}-${identity.generation}-${day}.zip`;
@@ -775,7 +747,7 @@ function weeklyFileName(
 
 function weeklyPattern(
   prefix: string,
-  identity: ClaimedBackupDirectories,
+  identity: BackupDeviceIdentity & { generation: string },
 ): RegExp {
   return new RegExp(
     `^${prefix}${identity.deviceName}-${identity.generation}-\\d{4}-\\d{2}-\\d{2}\\.zip$`,
@@ -797,8 +769,62 @@ async function createSettingsBackupContents(timestamp: number): Promise<string> 
   return `${JSON.stringify(backup, null, 2)}\n`;
 }
 
-async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResult> {
-  const attemptedAt = Date.now();
+interface BackupSnapshot {
+  savedPagesContents: string;
+  readingListContents: string;
+  settingsContents: string;
+  bookmarksContents: string;
+  archiveContents: string;
+  deviceZip: Uint8Array;
+  sharedZip: Uint8Array;
+}
+
+// Both destinations consume this one snapshot; backup scope lives here only.
+async function createBackupSnapshot(timestamp: number): Promise<BackupSnapshot> {
+  const [savedPagesContents, readingListContents, settingsContents] = await Promise.all([
+    exportSessionsJson(),
+    exportReadingListJson(),
+    createSettingsBackupContents(timestamp),
+  ]);
+
+  if (!(await browser.permissions.contains({ permissions: ['bookmarks'] }))) {
+    throw new Error('需要先允许 Bok 读取 Chrome 书签');
+  }
+
+  const bookmarksBar = await readBookmarksBar();
+  const backup: BookmarkBackupFile = {
+    schemaVersion: 1,
+    kind: 'bok-bookmarks-backup',
+    createdAt: new Date(timestamp).toISOString(),
+    source: 'bookmarks-bar',
+    counts: countBackupNodes(bookmarksBar),
+    bookmarksBar: toBackupNode(bookmarksBar),
+  };
+  const bookmarksContents = `${JSON.stringify(backup, null, 2)}\n`;
+  const archiveStore = await readBookmarkArchiveStore();
+  const archiveContents = exportBookmarkArchiveJson(archiveStore, timestamp);
+
+
+  const [deviceZip, sharedZip] = await Promise.all([
+    createWeeklyBackupZip({
+      [SAVED_PAGES_BACKUP_FILE_NAME]: savedPagesContents,
+      [SETTINGS_BACKUP_FILE_NAME]: settingsContents,
+    }),
+    createWeeklyBackupZip({
+      [BOOKMARKS_BACKUP_FILE_NAME]: bookmarksContents,
+      [READING_LIST_BACKUP_FILE_NAME]: readingListContents,
+      [BOOKMARK_ARCHIVE_BACKUP_FILE_NAME]: archiveContents,
+    }),
+  ]);
+  return { savedPagesContents, readingListContents, settingsContents,
+    bookmarksContents, archiveContents, deviceZip, sharedZip };
+}
+
+async function performLocalBackup(
+  force: boolean,
+  attemptedAt: number,
+  snapshot: () => Promise<BackupSnapshot>,
+): Promise<BookmarkBackupResult> {
   const today = localDayKey(attemptedAt);
   const currentWeek = localWeekKey(attemptedAt);
   const state = await getBookmarkBackupState();
@@ -819,6 +845,7 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
     if (
       !force &&
       state.deviceName === directories.deviceName &&
+      state.lastError === null &&
       state.lastSuccessfulBackupDay === today &&
       state.lastBackupFileName === bookmarksPath &&
       state.lastSavedPagesBackupFileName === savedPagesPath &&
@@ -828,32 +855,11 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
       state.lastSuccessfulWeeklyBackupWeek === currentWeek &&
       state.lastSuccessfulSharedWeeklyBackupWeek === currentWeek
     ) {
-      await mirrorCloudflareBackup(directories.root, state, false, today);
       return { status: 'already-backed-up', state };
     }
 
-    const [savedPagesContents, readingListContents, settingsContents] = await Promise.all([
-      exportSessionsJson(),
-      exportReadingListJson(),
-      createSettingsBackupContents(attemptedAt),
-    ]);
-
-    if (!(await browser.permissions.contains({ permissions: ['bookmarks'] }))) {
-      throw new Error('需要先允许 Bok 读取 Chrome 书签');
-    }
-
-    const bookmarksBar = await readBookmarksBar();
-    const backup: BookmarkBackupFile = {
-      schemaVersion: 1,
-      kind: 'bok-bookmarks-backup',
-      createdAt: new Date(attemptedAt).toISOString(),
-      source: 'bookmarks-bar',
-      counts: countBackupNodes(bookmarksBar),
-      bookmarksBar: toBackupNode(bookmarksBar),
-    };
-    const bookmarksContents = `${JSON.stringify(backup, null, 2)}\n`;
-    const archiveStore = await readBookmarkArchiveStore();
-    const archiveContents = exportBookmarkArchiveJson(archiveStore, attemptedAt);
+    const { savedPagesContents, readingListContents, settingsContents,
+      bookmarksContents, archiveContents, deviceZip, sharedZip } = await snapshot();
 
     await assertCurrentDeviceClaim(directories.root, directories);
     await writeVerifiedBackupFile(
@@ -920,15 +926,11 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
         directories.device,
         HISTORY_DIRECTORY_NAME,
       );
-      const weeklyZip = await createWeeklyBackupZip({
-        [SAVED_PAGES_BACKUP_FILE_NAME]: savedPagesContents,
-        [SETTINGS_BACKUP_FILE_NAME]: settingsContents,
-      });
       await assertCurrentDeviceClaim(directories.root, directories);
       await writeVerifiedBinaryBackupFile(
         history,
         deviceWeeklyBackupFileName,
-        weeklyZip,
+        deviceZip,
       );
       await assertCurrentDeviceClaim(directories.root, directories);
       await pruneWeeklyBackups(
@@ -941,16 +943,11 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
         directories.shared,
         HISTORY_DIRECTORY_NAME,
       );
-      const weeklyZip = await createWeeklyBackupZip({
-        [BOOKMARKS_BACKUP_FILE_NAME]: bookmarksContents,
-        [READING_LIST_BACKUP_FILE_NAME]: readingListContents,
-        [BOOKMARK_ARCHIVE_BACKUP_FILE_NAME]: archiveContents,
-      });
       await assertCurrentDeviceClaim(directories.root, directories);
       await writeVerifiedBinaryBackupFile(
         history,
         sharedWeeklyBackupFileName,
-        weeklyZip,
+        sharedZip,
       );
       await assertCurrentDeviceClaim(directories.root, directories);
       await pruneWeeklyBackups(
@@ -991,16 +988,173 @@ async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResu
       lastError: null,
     };
     await writeBackupState(successfulState);
-    await mirrorCloudflareBackup(
-      directories.root,
-      successfulState,
-      force,
-      today,
-    );
     return { status: 'success', state: successfulState };
   } catch (error) {
     return failBackup(attemptedAt, error);
   }
+}
+
+function encodeBackup(contents: string): Uint8Array {
+  return new TextEncoder().encode(contents);
+}
+
+async function ensureR2DeviceIdentity(): Promise<BackupDeviceIdentity> {
+  const local = await ensureStoredDeviceIdentity();
+  return navigator.locks.request('bok-backup-device-identity', async () => {
+    const stored = (await browser.storage.local.get(R2_DEVICE_CLAIM_ID_KEY))[R2_DEVICE_CLAIM_ID_KEY];
+    const claimId = typeof stored === 'string' && stored ? stored : local.claimId;
+    if (claimId !== stored) {
+      await browser.storage.local.set({ [R2_DEVICE_CLAIM_ID_KEY]: claimId });
+    }
+    return { deviceName: await getBackupDeviceName(), claimId };
+  });
+}
+
+async function requireR2Claim(
+  client: ReturnType<typeof createR2Client>,
+  identity: BackupDeviceIdentity,
+): Promise<BackupDeviceIdentity & { generation: string }> {
+  const path = relativeDevicePath(identity.deviceName, DEVICE_CLAIM_FILE_NAME);
+  let bytes = await client.get(path);
+  if (bytes === null) {
+    const claim: BackupDeviceClaimFile = {
+      schemaVersion: 1, kind: 'bok-backup-device-claim', ...identity,
+      claimedAt: new Date().toISOString(),
+    };
+    // Conditional creation prevents two installations from taking the same name.
+    await client.put(path, encodeBackup(`${JSON.stringify(claim, null, 2)}\n`), {
+      ifNoneMatch: '*',
+    });
+    bytes = await client.get(path);
+  }
+  let claim: Partial<BackupDeviceClaimFile> | null = null;
+  try {
+    claim = JSON.parse(new TextDecoder().decode(bytes!));
+  } catch { /* Invalid claims must never be overwritten. */ }
+  if (!claim || claim.schemaVersion !== 1 || claim.kind !== 'bok-backup-device-claim' ||
+    claim.deviceName !== identity.deviceName || claim.claimId !== identity.claimId ||
+    typeof claim.claimedAt !== 'string' || !Number.isFinite(Date.parse(claim.claimedAt))) {
+    throw new R2BackupError('claim-conflict');
+  }
+  return { ...identity, generation: claim.claimedAt.replace(/[^0-9A-Za-z]/g, '') };
+}
+
+async function assertR2Identity(
+  client: ReturnType<typeof createR2Client>,
+  identity: BackupDeviceIdentity,
+): Promise<void> {
+  const current = await ensureR2DeviceIdentity();
+  if (current.deviceName !== identity.deviceName || current.claimId !== identity.claimId) {
+    throw new R2BackupError('identity-changed');
+  }
+  await requireR2Claim(client, identity);
+}
+
+async function performR2Backup(
+  settings: R2BackupSettings,
+  force: boolean,
+  attemptedAt: number,
+  snapshot: () => Promise<BackupSnapshot>,
+): Promise<BackupDestinationResult> {
+  try {
+    const state = await getR2BackupState();
+    const identity = await ensureR2DeviceIdentity();
+    const today = localDayKey(attemptedAt);
+    const week = localWeekKey(attemptedAt);
+    if (!force && state.lastError === null && state.lastSuccessfulBackupDay === today &&
+      state.lastSuccessfulWeeklyBackupWeek === week &&
+      state.deviceName === identity.deviceName && state.claimId === identity.claimId) {
+      return { status: 'already-backed-up' };
+    }
+    const client = createR2Client(settings);
+    const claimed = await requireR2Claim(client, identity);
+    const data = await snapshot();
+    const files = [
+      [relativeDevicePath(identity.deviceName, SAVED_PAGES_BACKUP_FILE_NAME), encodeBackup(data.savedPagesContents)],
+      [relativeDevicePath(identity.deviceName, SETTINGS_BACKUP_FILE_NAME), encodeBackup(data.settingsContents)],
+      [relativeSharedPath(BOOKMARKS_BACKUP_FILE_NAME), encodeBackup(data.bookmarksContents)],
+      [relativeSharedPath(READING_LIST_BACKUP_FILE_NAME), encodeBackup(data.readingListContents)],
+      [relativeSharedPath(BOOKMARK_ARCHIVE_BACKUP_FILE_NAME), encodeBackup(data.archiveContents)],
+    ] as Array<[string, Uint8Array]>;
+    const weeklyDue = state.lastSuccessfulWeeklyBackupWeek !== week ||
+      state.deviceName !== identity.deviceName || state.claimId !== identity.claimId;
+    const deviceHistory = relativeDevicePath(identity.deviceName, `${HISTORY_DIRECTORY_NAME}/`);
+    const sharedHistory = relativeSharedPath(`${HISTORY_DIRECTORY_NAME}/`);
+    if (weeklyDue) {
+      files.push(
+        [deviceHistory + weeklyFileName(DEVICE_WEEKLY_BACKUP_PREFIX, claimed, today), data.deviceZip],
+        [sharedHistory + weeklyFileName(SHARED_WEEKLY_BACKUP_PREFIX, claimed, today), data.sharedZip],
+      );
+    }
+    for (const [path, bytes] of files) {
+      await assertR2Identity(client, identity);
+      await client.put(path, bytes);
+    }
+    if (weeklyDue) {
+      for (const [directory, prefix] of [
+        [deviceHistory, DEVICE_WEEKLY_BACKUP_PREFIX],
+        [sharedHistory, SHARED_WEEKLY_BACKUP_PREFIX],
+      ]) {
+        const pattern = weeklyPattern(prefix, claimed);
+        const names = (await client.list(`${directory}${prefix}${claimed.deviceName}-${claimed.generation}-`))
+          .filter((path) => path.startsWith(directory) && pattern.test(path.slice(directory.length)))
+          .sort().reverse();
+        for (const path of names.slice(WEEKLY_BACKUP_LIMIT)) {
+          await assertR2Identity(client, identity);
+          await client.delete(path);
+        }
+      }
+    }
+    await assertR2Identity(client, identity);
+    const saved = await saveR2BackupState(settings, {
+      schemaVersion: 1,
+      lastSuccessfulBackupAt: attemptedAt,
+      lastAttemptAt: attemptedAt,
+      lastError: null,
+      lastUploadedFileCount: files.length,
+      lastSuccessfulBackupDay: today,
+      lastSuccessfulWeeklyBackupWeek: week,
+      deviceName: identity.deviceName,
+      claimId: identity.claimId,
+    });
+    if (!saved) throw new R2BackupError('configuration-changed');
+    return { status: 'success' };
+  } catch (error) {
+    const state = await recordR2BackupFailure(settings, error);
+    return { status: 'failed', error: state?.lastError ?? 'R2 配置已改变，请重新备份' };
+  }
+}
+
+async function performBookmarkBackup(force: boolean): Promise<BookmarkBackupResult> {
+  const attemptedAt = Date.now();
+  let snapshotPromise: Promise<BackupSnapshot> | undefined;
+  const snapshot = () => snapshotPromise ??= createBackupSnapshot(attemptedAt);
+  // Run each destination in its own error boundary, including configuration reads.
+  const localTask = (async (): Promise<BackupDestinationResult> => {
+    try {
+      if (!(await getBackupDirectoryHandle())) return { status: 'not-configured' };
+      const result = await performLocalBackup(force, attemptedAt, snapshot);
+      return { status: result.status, ...(result.state.lastError ? { error: result.state.lastError } : {}) };
+    } catch (error) {
+      await failBackup(attemptedAt, error).catch(() => undefined);
+      return { status: 'failed', error: backupErrorMessage(error) };
+    }
+  })();
+  const r2Task = (async (): Promise<BackupDestinationResult> => {
+    try {
+      const settings = await getR2BackupSettings();
+      return settings ? await performR2Backup(settings, force, attemptedAt, snapshot)
+        : { status: 'not-configured' };
+    } catch {
+      return { status: 'failed', error: '无法读取 R2 备份配置或状态，请重试' };
+    }
+  })();
+  const [local, r2] = await Promise.all([localTask, r2Task]);
+  const configured = [local, r2].filter((result) => result.status !== 'not-configured');
+  const status = !configured.length || configured.some((result) => result.status === 'failed')
+    ? 'failed'
+    : configured.every((result) => result.status === 'already-backed-up') ? 'already-backed-up' : 'success';
+  return { status, state: await getBookmarkBackupState(), local, r2 };
 }
 
 export function isBookmarkBackupCommand(value: unknown): value is BookmarkBackupCommand {
@@ -1120,7 +1274,8 @@ export async function chooseBookmarkBackupDirectory(): Promise<BookmarkBackupSta
 
   const state = await getBookmarkBackupState();
   const nextState: BookmarkBackupState = {
-    ...state,
+    ...EMPTY_BACKUP_STATE,
+    deviceName: state.deviceName,
     directoryName: selected.name,
     lastError: null,
   };
@@ -1140,7 +1295,7 @@ export function runBookmarkBackup(force = false): Promise<BookmarkBackupResult> 
     }
     return forcedBackupQueued;
   }
-  const task = performBookmarkBackup(force);
+  const task = (async () => navigator.locks.request('bok-backup-files', () => performBookmarkBackup(force)))();
   backupInFlight = task;
   void task.then(
     () => {

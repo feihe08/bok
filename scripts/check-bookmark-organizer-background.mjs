@@ -1,3 +1,4 @@
+import './helpers/web-locks.mjs';
 import assert from 'node:assert/strict';
 import { fakeBrowser } from 'wxt/testing';
 

@@ -23,7 +23,14 @@ export interface BookmarkBackupState {
   lastError: string | null;
 }
 
+export interface BackupDestinationResult {
+  status: 'success' | 'already-backed-up' | 'failed' | 'not-configured';
+  error?: string;
+}
+
 export interface BookmarkBackupResult {
+  local?: BackupDestinationResult;
+  r2?: BackupDestinationResult;
   status: 'success' | 'already-backed-up' | 'failed';
   state: BookmarkBackupState;
 }

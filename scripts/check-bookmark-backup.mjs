@@ -1,7 +1,7 @@
+import './helpers/web-locks.mjs';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { fakeBrowser } from 'wxt/testing';
-import cloudflareWorker from '../workers/bok-cloud-backup/worker.mjs';
 
 class MemoryFile {
   constructor(contents = '') {
@@ -225,7 +225,6 @@ fakeBrowser.bookmarks.getSubTree = async () => [
 
 const settings = await import('../libs/saved-pages/settings.ts');
 const aiSettings = await import('../libs/bookmarks/organization-ai-settings.ts');
-const cloudflare = await import('../libs/backup/cloudflare.ts');
 const backup = await import('../libs/backup/backup.ts');
 
 await fakeBrowser.storage.local.set({
@@ -323,102 +322,117 @@ assert.deepEqual(
 const firstDeviceWeeklyBytes = await readBytes(root, deviceWeekly);
 let firstSharedWeeklyBytes = await readBytes(root, sharedWeekly);
 
-const cloudflareToken = 'cloudflare-token-abcdefghijklmnopqrstuvwxyz';
-await fakeBrowser.storage.local.set({
-  [cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY]: {
-    schemaVersion: 1,
-    workerUrl: 'https://backup.example.com',
-    accessToken: cloudflareToken,
-  },
+const r2 = await import('../libs/backup/r2.ts');
+const r2Settings = r2.createR2BackupSettings({
+  endpoint: 'https://example.r2.cloudflarestorage.com', bucket: 'bok-backups',
+  accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key',
 });
-const cloudflareRequests = [];
-const cloudflareObjects = new Map();
-const cloudflareWorkerEnv = {
-  BACKUP_TOKEN: cloudflareToken,
-  BACKUPS: {
-    async put(key, value) {
-      const bytes = new Uint8Array(value);
-      cloudflareObjects.set(key, bytes);
-      return { key, size: bytes.length, etag: `etag-${key}` };
-    },
-    async list({ prefix }) {
-      return {
-        objects: [...cloudflareObjects.keys()]
-          .filter((key) => key.startsWith(prefix))
-          .map((key) => ({ key })),
-      };
-    },
-    async delete(keys) {
-      for (const key of Array.isArray(keys) ? keys : [keys]) {
-        cloudflareObjects.delete(key);
-      }
-    },
-  },
-};
-globalThis.fetch = async (url, init) => {
-  const requestUrl = String(url);
-  cloudflareRequests.push({ url: requestUrl, init });
-  return cloudflareWorker.fetch(new Request(requestUrl, init), cloudflareWorkerEnv);
-};
-const mirrored = await backup.runBookmarkBackup(true);
-assert.equal(mirrored.status, 'success');
-const cloudflareUploads = cloudflareRequests.filter(({ init }) => init.method === 'PUT');
-assert.deepEqual(
-  cloudflareUploads.map(({ url }) => url.split('/v1/objects/')[1]).sort(),
-  [
-    'devices/personal/bok-saved-pages.json',
-    'devices/personal/bok-settings.json',
-    'devices/personal/device.json',
-    mirrored.state.lastWeeklyBackupFileName,
-    'shared/bok-bookmark-archive.json',
-    'shared/bok-bookmarks.json',
-    'shared/bok-reading-list.json',
-    mirrored.state.lastSharedWeeklyBackupFileName,
-  ].sort(),
-);
-assert.ok(cloudflareUploads.every(({ init }) =>
-  init.headers.Authorization === `Bearer ${cloudflareToken}`));
-assert.ok(cloudflareUploads.every(({ init }) =>
-  init.headers['X-Bok-Size'] === String(new Uint8Array(init.body).length)));
-assert.equal(cloudflareObjects.size, 8);
-assert.equal(
-  JSON.stringify(JSON.parse(
-    await readText(root, 'devices/personal/bok-settings.json'),
-  )).includes(cloudflareToken),
-  false,
-);
-assert.equal((await cloudflare.getCloudflareBackupState()).lastUploadedFileCount, 8);
-
-globalThis.fetch = async () => new Response(null, { status: 503 });
-const localSuccessWithRemoteFailure = await backup.runBookmarkBackup(true);
-assert.equal(localSuccessWithRemoteFailure.status, 'success');
-assert.equal(localSuccessWithRemoteFailure.state.lastError, null);
-assert.match(
-  (await cloudflare.getCloudflareBackupState()).lastError ?? '',
-  /Cloudflare 远端镜像失败/,
-);
-
-const originalStorageGet = fakeBrowser.storage.local.get.bind(fakeBrowser.storage.local);
-let rejectCloudflareSettingsRead = true;
-fakeBrowser.storage.local.get = async (keys) => {
-  if (rejectCloudflareSettingsRead && keys === cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY) {
-    rejectCloudflareSettingsRead = false;
-    throw new Error('storage temporarily unavailable');
+await fakeBrowser.storage.local.set({ [r2.R2_BACKUP_SETTINGS_KEY]: r2Settings });
+const objects = new Map();
+const requests = [];
+const s3Fetch = async (request) => {
+  const url = new URL(request.url);
+  const key = decodeURIComponent(url.pathname.split('/').slice(2).join('/'));
+  requests.push({ method: request.method, key });
+  assert.match(request.headers.get('Authorization'), /^AWS4-HMAC-SHA256 /);
+  if (url.searchParams.get('list-type') === '2') {
+    const prefix = url.searchParams.get('prefix') ?? '';
+    return new Response('<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>' +
+      [...objects.keys()].filter(key => key.startsWith(prefix)).map(key => `<Contents><Key>${encodeURIComponent(key)}</Key></Contents>`).join('') + '</ListBucketResult>');
   }
-  return originalStorageGet(keys);
+  if (request.method === 'GET') {
+    return objects.has(key) ? new Response(objects.get(key)) : new Response(null, { status: 404 });
+  }
+  if (request.method === 'DELETE') { objects.delete(key); return new Response(null, { status: 204 }); }
+  assert.equal(request.method, 'PUT');
+  if (request.headers.get('If-None-Match') === '*' && objects.has(key)) return new Response(null, { status: 412 });
+  objects.set(key, new Uint8Array(await request.arrayBuffer()));
+  return new Response(null, { status: 200 });
 };
-const localSuccessWithCloudStateReadFailure = await backup.runBookmarkBackup(true);
-fakeBrowser.storage.local.get = originalStorageGet;
-assert.equal(localSuccessWithCloudStateReadFailure.status, 'success');
-assert.equal(localSuccessWithCloudStateReadFailure.state.lastError, null);
-assert.match(
-  (await cloudflare.getCloudflareBackupState()).lastError ?? '',
-  /Cloudflare 远端镜像失败/,
-);
-await fakeBrowser.storage.local.remove([
-  cloudflare.CLOUDFLARE_BACKUP_SETTINGS_KEY,
-  cloudflare.CLOUDFLARE_BACKUP_STATE_KEY,
-]);
+globalThis.fetch = s3Fetch;
+const dual = await backup.runBookmarkBackup(true);
+assert.equal(dual.status, 'success');
+assert.equal(dual.local.status, 'success');
+assert.equal(dual.r2.status, 'success');
+assert.equal(objects.size, 8);
+for (const path of [
+  'devices/personal/bok-saved-pages.json', 'devices/personal/bok-settings.json',
+  'shared/bok-bookmarks.json', 'shared/bok-reading-list.json', 'shared/bok-bookmark-archive.json',
+]) {
+  assert.equal(new TextDecoder().decode(objects.get(path)), await readText(root, path));
+}
+assert.equal(new TextDecoder().decode(objects.get('devices/personal/bok-settings.json')).includes(r2Settings.secretAccessKey), false);
+assert.equal((await r2.getR2BackupState()).lastUploadedFileCount, 7);
+assert.equal((await backup.runBookmarkBackup()).status, 'already-backed-up');
+
+// Archive backup waits behind a full snapshot, then updates both destinations together.
+const savedPagesFile = fileAt(root, 'devices/personal/bok-saved-pages.json');
+const originalCreateWritable = savedPagesFile.createWritable.bind(savedPagesFile);
+let releaseDailyWrite, startedDailyWrite;
+const dailyWriteStarted = new Promise(resolve => { startedDailyWrite = resolve; });
+savedPagesFile.createWritable = async () => {
+  startedDailyWrite();
+  await new Promise(resolve => { releaseDailyWrite = resolve; });
+  return originalCreateWritable();
+};
+const fullBackupInFlight = backup.runBookmarkBackup(true);
+await dailyWriteStarted;
+const newerArchive = { schemaVersion: 1, revision: 1, archives: [] };
+await fakeBrowser.storage.local.set({ bookmarkArchiveStore: newerArchive });
+const archiveWrite = backup.writeBookmarkArchiveBackup(newerArchive);
+releaseDailyWrite();
+assert.equal((await fullBackupInFlight).status, 'success');
+await archiveWrite;
+savedPagesFile.createWritable = originalCreateWritable;
+assert.equal(JSON.parse(await readText(root, 'shared/bok-bookmark-archive.json')).archiveStore.revision, 1);
+assert.equal(JSON.parse(new TextDecoder().decode(objects.get('shared/bok-bookmark-archive.json'))).archiveStore.revision, 1);
+
+// Remote failure does not prevent local success, and automatic retry remains eligible.
+globalThis.fetch = async () => new Response(null, { status: 503 });
+const remoteFailure = await backup.runBookmarkBackup(true);
+assert.equal(remoteFailure.status, 'failed');
+assert.equal(remoteFailure.local.status, 'success');
+assert.equal(remoteFailure.state.lastError, null);
+assert.equal(remoteFailure.r2.status, 'failed');
+assert.ok((await r2.getR2BackupState()).lastError);
+globalThis.fetch = s3Fetch;
+assert.equal((await backup.runBookmarkBackup()).r2.status, 'success');
+
+// Denied local access must not block R2; the remote result survives overall failure.
+root.permission = 'denied';
+const localFailure = await backup.runBookmarkBackup(true);
+assert.equal(localFailure.local.status, 'failed');
+assert.equal(localFailure.r2.status, 'success');
+root.permission = 'granted';
+assert.equal((await backup.runBookmarkBackup()).local.status, 'success');
+
+// A missing local directory is unconfigured, so R2-only backups succeed.
+const localStateBeforeUnconfigure = await backup.getBookmarkBackupState();
+installIndexedDbMock();
+const remoteOnly = await backup.runBookmarkBackup(true);
+assert.equal(remoteOnly.local.status, 'not-configured');
+assert.equal(remoteOnly.r2.status, 'success');
+assert.equal(remoteOnly.status, 'success');
+await backup.writeBookmarkArchiveBackup(newerArchive);
+assert.equal(JSON.parse(new TextDecoder().decode(objects.get('shared/bok-bookmark-archive.json'))).archiveStore.revision, 1);
+await backup.chooseBookmarkBackupDirectory();
+await fakeBrowser.storage.local.set({ [backup.BOOKMARK_BACKUP_STATE_KEY]: localStateBeforeUnconfigure });
+assert.equal((await backup.runBookmarkBackup(true)).status, 'success');
+
+// A different installation's R2 device claim must not be overwritten.
+const claimKey = 'devices/personal/device.json';
+const validClaim = objects.get(claimKey);
+objects.set(claimKey, new TextEncoder().encode(JSON.stringify({
+  ...JSON.parse(new TextDecoder().decode(validClaim)), claimId: 'other-installation',
+})));
+const uploadsBeforeConflict = requests.filter(x => x.method === 'PUT').length;
+const conflictRemote = await backup.runBookmarkBackup(true);
+assert.equal(conflictRemote.r2.status, 'failed');
+assert.equal(conflictRemote.local.status, 'success');
+assert.equal(requests.filter(x => x.method === 'PUT').length, uploadsBeforeConflict);
+objects.set(claimKey, validClaim);
+
+await fakeBrowser.storage.local.remove([r2.R2_BACKUP_SETTINGS_KEY, r2.R2_BACKUP_STATE_KEY]);
 
 const claimBeforeReuse = await readText(root, 'devices/personal/device.json');
 await backup.saveBackupDeviceName(' Personal ');
@@ -609,5 +623,29 @@ const offlineNameState = await backup.saveBackupDeviceName('offline');
 assert.equal(offlineNameState.deviceName, 'offline');
 assert.equal(await backup.getBackupDeviceName(), 'offline');
 root.permission = 'granted';
+
+// Changing a local folder starts its independent weekly history in the new root.
+const newRoot = new MemoryDirectory('new-backup-root');
+globalThis.window.showDirectoryPicker = async () => newRoot;
+await backup.chooseBookmarkBackupDirectory();
+const newRootResult = await backup.runBookmarkBackup(true);
+assert.equal(newRootResult.status, 'success');
+assert.ok(fileAt(newRoot, newRootResult.state.lastWeeklyBackupFileName));
+assert.ok(fileAt(newRoot, newRootResult.state.lastSharedWeeklyBackupFileName));
+globalThis.window.showDirectoryPicker = async () => root;
+await backup.chooseBookmarkBackupDirectory();
+await backup.runBookmarkBackup(true);
+
+// Local ownership reset cannot revoke this installation's independent R2 claim.
+await backup.saveBackupDeviceName('r2-independent');
+await fakeBrowser.storage.local.set({ [r2.R2_BACKUP_SETTINGS_KEY]: r2Settings });
+globalThis.fetch = s3Fetch;
+assert.equal((await backup.runBookmarkBackup(true)).status, 'success');
+const r2ClaimBeforeLocalTakeover = new TextDecoder().decode(objects.get('devices/r2-independent/device.json'));
+await backup.takeOverBackupDeviceName('r2-independent');
+const afterLocalTakeover = await backup.runBookmarkBackup(true);
+assert.equal(afterLocalTakeover.local.status, 'success');
+assert.equal(afterLocalTakeover.r2.status, 'success');
+assert.equal(new TextDecoder().decode(objects.get('devices/r2-independent/device.json')), r2ClaimBeforeLocalTakeover);
 
 console.log('bookmark backup check passed');

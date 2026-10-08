@@ -1,3 +1,4 @@
+import './helpers/web-locks.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock } from 'node:test';
