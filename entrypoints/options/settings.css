@@ -678,6 +678,63 @@ button { color: inherit; }
   border: 0;
 }
 
+.auto-tidy-toggle {
+  display: inline-flex;
+  min-height: 38px;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.auto-tidy-toggle input { accent-color: var(--accent); }
+
+.auto-tidy-toggle input:focus-visible,
+.auto-tidy-settings summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+
+.auto-tidy-number { width: 140px; }
+
+.auto-tidy-actions { display: flex; gap: 8px; margin-top: 16px; }
+
+.auto-tidy-settings .auto-tidy-note,
+.auto-tidy-status,
+.auto-tidy-window p,
+.auto-tidy-result p {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 0.78125rem;
+  line-height: 1.6;
+}
+
+.auto-tidy-status:empty { margin: 0; }
+
+.auto-tidy-settings .settings-field-error { color: var(--danger); }
+
+.auto-tidy-preview,
+.auto-tidy-result { margin-top: 24px; }
+
+.auto-tidy-settings h3,
+.auto-tidy-settings h4 { margin: 0; font-size: 0.875rem; line-height: 1.5; }
+
+.auto-tidy-window { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+
+.auto-tidy-settings details { margin-top: 10px; font-size: 0.78125rem; line-height: 1.6; }
+
+.auto-tidy-settings summary { width: fit-content; padding: 3px 0; cursor: pointer; }
+
+.auto-tidy-settings ul { margin: 8px 0 0; padding-left: 20px; font-size: 0.78125rem; line-height: 1.6; }
+
+.auto-tidy-settings li + li { margin-top: 6px; }
+
+.auto-tidy-window li span { display: block; overflow-wrap: anywhere; }
+
+.auto-tidy-window li span + span { color: var(--text-muted); }
+
+.auto-tidy-result a { color: var(--accent); overflow-wrap: anywhere; text-underline-offset: 3px; }
+
 @media (max-width: 760px) {
   .settings-layout {
     display: block;

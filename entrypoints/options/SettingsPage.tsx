@@ -58,6 +58,7 @@ import {
   type BookmarkOrganizationAiTestResponse,
 } from '../../libs/bookmarks/organization-ai-settings';
 import { useBokTheme } from '../shared/useBokTheme';
+import AutoTidySettings from './AutoTidySettings';
 
 type DirectoryPermission = 'granted' | 'denied' | 'prompt' | 'missing';
 type Notice = { type: 'success' | 'error'; message: string };
@@ -66,6 +67,7 @@ type SettingsSection =
   | 'bookmarks'
   | 'bookmark-ai'
   | 'saved-pages'
+  | 'auto-tidy'
   | 'backup'
   | 'import';
 
@@ -75,6 +77,7 @@ const NOTICE_EXIT_DURATION_MS = 120;
 function getSettingsSection(): SettingsSection {
   if (window.location.hash === '#import-settings') return 'import';
   if (window.location.hash === '#backup-settings') return 'backup';
+  if (window.location.hash === '#auto-tidy-settings') return 'auto-tidy';
   if (window.location.hash === '#saved-pages-settings') return 'saved-pages';
   if (window.location.hash === '#bookmark-ai-settings') return 'bookmark-ai';
   if (window.location.hash === '#bookmark-settings') return 'bookmarks';
@@ -913,6 +916,12 @@ export default function SettingsPage() {
               已保存网页
             </a>
             <a
+              href="#auto-tidy-settings"
+              aria-current={activeSection === 'auto-tidy' ? 'location' : undefined}
+            >
+              自动整理标签页
+            </a>
+            <a
               href="#backup-settings"
               aria-current={activeSection === 'backup' ? 'location' : undefined}
             >
@@ -930,7 +939,7 @@ export default function SettingsPage() {
         <main id="settings-content" className="settings-content" tabIndex={-1}>
           <header className="settings-header">
             <h1>设置</h1>
-            <p>管理机器名称、书签、Bok 已保存网页和备份。</p>
+            <p>管理机器名称、书签、标签页、Bok 已保存网页和备份。</p>
           </header>
 
           <section
@@ -1350,6 +1359,8 @@ export default function SettingsPage() {
               </div>
             </dl>
           </section>
+
+          <AutoTidySettings />
 
           <section
             id="backup-settings"

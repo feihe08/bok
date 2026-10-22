@@ -905,3 +905,54 @@ export async function restoreTaskGroupBindings(): Promise<void> {
   }
   if (changed) await setBindings(bindings);
 }
+
+/** Read complete bindings, including ignored members, before automatic saving. */
+export async function getTaskGroupBindingsForAutomaticSave(
+  browserGroupIds: number[],
+): Promise<TaskGroupBinding[]> {
+  const ids = new Set(browserGroupIds);
+  return Object.values(await getBindings()).filter((binding) => ids.has(binding.browserGroupId));
+}
+
+/** Keep closed members saved but unmapped, so later synchronization cannot delete them. */
+export async function settleAutomaticallySavedGroups(
+  snapshots: TaskGroupBinding[],
+  survivingTabs: Browser.tabs.Tab[],
+): Promise<void> {
+  if (snapshots.length === 0) return;
+  const bindings = await getBindings();
+  const tabs = new Map(survivingTabs.map((tab) => [tab.id, tab]));
+  for (const snapshot of snapshots) {
+    const key = bindingKey(snapshot.sessionId, snapshot.savedGroupId);
+    const survivors = Object.entries(snapshot.savedTabIdByBrowserTabId).flatMap(([id, savedId]) => {
+      const tab = tabs.get(Number(id));
+      return tab && tab.groupId >= 0 ? [{ id, savedId, tab }] : [];
+    });
+    // Chrome can give a moved group a new ID while a close is in flight.
+    const locations = new Map(survivors.map(({ tab }) => [
+      `${tab.windowId}:${tab.groupId}`, { windowId: tab.windowId, groupId: tab.groupId },
+    ]));
+    const candidate = locations.size === 1 ? [...locations.values()][0] : undefined;
+    const originalLocation = { windowId: snapshot.windowId, groupId: snapshot.browserGroupId };
+    const snapshotIds = new Set(Object.keys(snapshot.savedTabIdByBrowserTabId).map(Number));
+    const movedWholeGroup = candidate && candidate.windowId !== snapshot.windowId &&
+      !survivingTabs.some((tab) => tab.groupId === snapshot.browserGroupId) &&
+      !survivingTabs.some((tab) => tab.groupId === candidate.groupId && !snapshotIds.has(tab.id!)) &&
+      !Object.entries(bindings).some(([otherKey, binding]) =>
+        otherKey !== key && binding.browserGroupId === candidate.groupId);
+    const location = candidate && (candidate.groupId === snapshot.browserGroupId || movedWholeGroup)
+      ? candidate : originalLocation;
+    const mapped = Object.fromEntries(survivors.filter(({ tab }) =>
+      tab.groupId === location.groupId && tab.windowId === location.windowId,
+    ).map(({ id, savedId }) => [id, savedId]));
+    if (Object.keys(mapped).length === 0) {
+      delete bindings[key];
+    } else {
+      bindings[key] = {
+        ...snapshot, browserGroupId: location.groupId, windowId: location.windowId,
+        savedTabIdByBrowserTabId: mapped, ignoredBrowserTabIds: [],
+      };
+    }
+  }
+  await setBindings(bindings);
+}

@@ -506,6 +506,11 @@ export default function BokPage() {
   const tabTaskButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const tabTaskStatusRefs = useRef(new Map<string, HTMLSelectElement>());
   const pendingTabTaskFocusRef = useRef<PendingTabTaskFocus | null>(null);
+  const pendingRecordLinkRef = useRef((() => {
+    const query = new URLSearchParams(window.location.search);
+    const sessionId = query.get('sessionId');
+    return sessionId ? { sessionId, groupId: query.get('groupId') } : null;
+  })());
   const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const sessionMenuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const menuItemRefs = useRef(new Map<string, Array<HTMLButtonElement | undefined>>());
@@ -664,6 +669,62 @@ export default function BokPage() {
         : (visibleSessions[0]?.id ?? ''),
     );
   }, [visibleSessions]);
+
+  useEffect(() => {
+    const target = pendingRecordLinkRef.current;
+    if (!target || loading || loadError) return;
+    const session = sessionsById.get(target.sessionId);
+    const group = target.groupId ? session?.items.find(
+      (item): item is Extract<ManagedSessionItem, { type: 'group' }> =>
+        item.type === 'group' && item.group.id === target.groupId,
+    )?.group : undefined;
+    if (!session || (target.groupId && !group)) {
+      pendingRecordLinkRef.current = null;
+      setActionNotice({
+        type: 'error',
+        message: '找不到这条保存记录，可能已被删除或移动。其他记录仍可正常查看。',
+        persistent: true,
+      });
+      return;
+    }
+    const targetView: ArchiveView = group
+      ? (session.archivedAt !== null || group.archivedAt !== null ? 'archived' : 'current')
+      : (getSessionsForView([session], 'current').length > 0 ? 'current' : 'archived');
+    if (archiveView !== targetView || taskFilter !== 'all' || searchValue) {
+      setArchiveView(targetView);
+      setTaskFilter('all');
+      setSearchValue('');
+      return;
+    }
+    if (collapsedSessionIds.has(session.id) || (group && collapsedGroupIds.has(group.id))) {
+      setCollapsedSessionIds((current) => {
+        const next = new Set(current);
+        next.delete(session.id);
+        return next;
+      });
+      if (group) setCollapsedGroupIds((current) => {
+        const next = new Set(current);
+        next.delete(group.id);
+        return next;
+      });
+      return;
+    }
+    if (!visibleSessions.some((item) => item.id === session.id)) return;
+    const frameId = requestAnimationFrame(() => {
+      const targetGroup = group ?? getMergedBrowserGroup(session);
+      const element = document.getElementById(`${group ? 'group' : 'session'}-${group?.id ?? session.id}`);
+      if (!element) return;
+      pendingRecordLinkRef.current = null;
+      setActiveSessionId(session.id);
+      element.scrollIntoView({ block: 'start', behavior: 'instant' });
+      const title = targetGroup
+        ? groupTitleButtonRefs.current.get(targetGroup.id)
+        : sessionTitleButtonRefs.current.get(session.id);
+      (title ?? document.getElementById('saved-groups'))?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [loading, loadError, sessionsById, archiveView, taskFilter, searchValue,
+    visibleSessions, collapsedSessionIds, collapsedGroupIds]);
 
   useEffect(() => {
     const pending = pendingTabTaskFocusRef.current;

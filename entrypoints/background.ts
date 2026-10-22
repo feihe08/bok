@@ -1,3 +1,10 @@
+import { isAutoTidyCommand, isAutoTidyMessage, type AutoTidyResponse } from '../libs/auto-tidy/messages';
+import {
+  AUTO_TIDY_ALARM, ensureAutoTidyRuntime, executeAutoTidyCommand,
+  getAutoTidyStopVersion, initializeAutoTidy, noteAutoTidyActivity, recordAutoTidyCooldown,
+  requestAutoTidyStop, runAutoTidy,
+} from '../libs/auto-tidy/runtime';
+import { recoverPendingAutoTidy } from '../libs/auto-tidy/executor';
 import {
   isSavedPageCommand,
   type SavedPageResponse,
@@ -187,7 +194,12 @@ const bookmarkOrganizerOperations = createBookmarkOrganizerOperations({
 let bookmarkOrganizerReady: Promise<void> | null = null;
 
 function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
-  const task = operationQueue.then(operation);
+  const task = operationQueue.then(async () => {
+    await ensureAutoTidyRuntime();
+    const recovered = await recoverPendingAutoTidy();
+    if (recovered) await recordAutoTidyCooldown(recovered);
+    return operation();
+  });
   operationQueue = task.then(
     () => undefined,
     () => undefined,
@@ -713,6 +725,7 @@ export default defineBackground(() => {
       console.error('[bok] failed to synchronize stored browser-group title', failure);
     }
     await runAutoArchive();
+    await initializeAutoTidy();
   }).catch((error) => {
     console.error('[bok] failed to initialize synced groups or run automatic archive', error);
   });
@@ -722,6 +735,10 @@ export default defineBackground(() => {
       void enqueueOperation(runAutoArchive).catch((error) => {
         console.error('[bok] failed to run scheduled archive', error);
       });
+    } else if (alarm.name === AUTO_TIDY_ALARM) {
+      void enqueueOperation(runAutoTidy).catch((error) => {
+        console.error('[bok] failed to run automatic tab tidy', error);
+      });
     } else if (alarm.name === CODEX_BOOKMARK_BRIDGE_ALARM) {
       void syncCodexBookmarkBridge().catch((error) => {
         console.error('[bok] failed to reconnect Codex bookmark bridge', error);
@@ -729,9 +746,24 @@ export default defineBackground(() => {
     }
   });
 
-  browser.tabs.onCreated.addListener(scheduleSavedPageStartupCheck);
+  browser.tabs.onCreated.addListener((tab) => {
+    scheduleSavedPageStartupCheck();
+    noteAutoTidyActivity(enqueueOperation, { tabId: tab.id, groupId: tab.groupId });
+  });
+
+  browser.tabs.onAttached.addListener((tabId) => {
+    noteAutoTidyActivity(enqueueOperation, { tabId });
+  });
+  browser.tabs.onDetached.addListener((tabId) => {
+    noteAutoTidyActivity(enqueueOperation, { tabId });
+  });
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.url !== undefined || changeInfo.groupId !== undefined ||
+        changeInfo.pinned !== undefined || changeInfo.audible !== undefined ||
+        changeInfo.status === 'loading') {
+      noteAutoTidyActivity(enqueueOperation, { tabId, groupId: tab.groupId });
+    }
     if (changeInfo.url !== undefined || changeInfo.status !== undefined) {
       scheduleSavedPageStartupCheck();
     }
@@ -754,7 +786,8 @@ export default defineBackground(() => {
     }
   });
 
-  browser.tabs.onActivated.addListener(() => {
+  browser.tabs.onActivated.addListener(({ tabId }) => {
+    noteAutoTidyActivity(enqueueOperation, { tabId });
     void refreshSaveGroupMenuState().catch(() => undefined);
   });
 
@@ -771,6 +804,7 @@ export default defineBackground(() => {
   });
 
   browser.tabs.onMoved.addListener((tabId) => {
+    noteAutoTidyActivity(enqueueOperation, { tabId });
     scheduleTaskTabReconcile(tabId);
   });
 
@@ -818,6 +852,7 @@ export default defineBackground(() => {
   });
 
   browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
+    noteAutoTidyActivity(enqueueOperation, { tabId });
     clearReadingListFeedback(tabId);
     if (removeInfo.isWindowClosing) {
       markTaskGroupWindowClosing(removeInfo.windowId);
@@ -830,11 +865,13 @@ export default defineBackground(() => {
   });
 
   browser.tabGroups.onUpdated.addListener((group) => {
+    noteAutoTidyActivity(enqueueOperation, { groupId: group.id });
     scheduleGroupBindingRestore();
     scheduleTaskGroupReconcile(group.id);
   });
 
   browser.tabGroups.onCreated.addListener((group) => {
+    noteAutoTidyActivity(enqueueOperation, { groupId: group.id });
     markTaskGroupCreated(group.id);
     scheduleTaskGroupAdoption(group.id);
     scheduleGroupBindingRestore();
@@ -849,10 +886,12 @@ export default defineBackground(() => {
   });
 
   browser.tabGroups.onMoved.addListener((group) => {
+    noteAutoTidyActivity(enqueueOperation, { groupId: group.id });
     scheduleTaskGroupReconcile(group.id);
   });
 
   browser.tabGroups.onRemoved.addListener((group) => {
+    noteAutoTidyActivity(enqueueOperation, { groupId: group.id });
     markTaskGroupRemoved(group.id);
     scheduleTaskGroupReconcile(group.id);
   });
@@ -938,6 +977,27 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (isAutoTidyMessage(message)) {
+      if (!isAutoTidyCommand(message)) {
+        sendResponse({ ok: false, error: '自动整理设置无效' } satisfies AutoTidyResponse);
+        return false;
+      }
+      const isUpdate = message.type === 'bok/set-auto-tidy-settings';
+      const requestedAtStopVersion = getAutoTidyStopVersion();
+      // Stop the in-flight batch before the queued settings write can run.
+      if (isUpdate && !message.settings.enabled) requestAutoTidyStop();
+      const operation = isUpdate
+        ? enqueueOperation(() => executeAutoTidyCommand(message, requestedAtStopVersion))
+        : executeAutoTidyCommand(message);
+      void operation.then(
+        (result) => sendResponse({ ok: true, result } satisfies AutoTidyResponse),
+        (error) => sendResponse({
+          ok: false, error: error instanceof Error ? error.message : String(error),
+        } satisfies AutoTidyResponse),
+      );
+      return true;
+    }
+
     if (handleBookmarkOrganizationAiMessage(message, sendResponse)) return true;
 
     if (isBookmarkOrganizerCommand(message)) {

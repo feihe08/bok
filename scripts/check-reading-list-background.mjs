@@ -68,6 +68,8 @@ fakeBrowser.tabs.onCreated = tabCreated;
 fakeBrowser.tabs.onUpdated = tabUpdated;
 fakeBrowser.tabs.onActivated = createEvent();
 fakeBrowser.tabs.onMoved = createEvent();
+fakeBrowser.tabs.onAttached = createEvent();
+fakeBrowser.tabs.onDetached = createEvent();
 fakeBrowser.tabs.onRemoved = tabRemoved;
 fakeBrowser.permissions.contains = async () => false;
 fakeBrowser.permissions.onAdded = createEvent();
