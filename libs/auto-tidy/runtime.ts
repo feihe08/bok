@@ -3,11 +3,11 @@ import type {
   AutoTidyCommand,
 } from './messages';
 import type {
-  AutoTidyPreview, AutoTidyResult, AutoTidyRuntimeState, AutoTidySettings,
+  AutoTidyPreview, AutoTidyRuntimeState, AutoTidySettings,
   AutoTidyState, AutoTidyUnit,
 } from './model';
 import {
-  AUTO_TIDY_COOLDOWN_MS, AUTO_TIDY_RUNTIME_KEY,
+  AUTO_TIDY_RUNTIME_KEY,
   getAutoTidySettings, setAutoTidySettings,
 } from './settings';
 import { planAutoTidy } from './planner';
@@ -63,13 +63,6 @@ export function requestAutoTidyStop(): void {
 
 export function getAutoTidyStopVersion(): number {
   return stopVersion;
-}
-
-export async function recordAutoTidyCooldown(result: AutoTidyResult): Promise<void> {
-  const state = await readRuntime();
-  if (!state) return;
-  state.cooldownUntilByWindow[String(result.windowId)] = result.completedAt + AUTO_TIDY_COOLDOWN_MS;
-  await browser.storage.session.set({ [AUTO_TIDY_RUNTIME_KEY]: state });
 }
 
 async function evaluate(persist: boolean, revalidateWindowId?: number) {
@@ -204,7 +197,6 @@ export async function runAutoTidy(): Promise<void> {
         candidate.windowId === unit.windowId && candidate.fingerprint === unit.fingerprint &&
         candidate.lastActivityAt <= unit.lastActivityAt);
     };
-    const result = await executeAutoTidyBatch(window.windowId, selected, revalidate, mayClose);
-    if (result) await recordAutoTidyCooldown(result);
+    await executeAutoTidyBatch(window.windowId, selected, revalidate, mayClose);
   }
 }

@@ -1,7 +1,7 @@
 import { isAutoTidyCommand, isAutoTidyMessage, type AutoTidyResponse } from '../libs/auto-tidy/messages';
 import {
   AUTO_TIDY_ALARM, ensureAutoTidyRuntime, executeAutoTidyCommand,
-  getAutoTidyStopVersion, initializeAutoTidy, noteAutoTidyActivity, recordAutoTidyCooldown,
+  getAutoTidyStopVersion, initializeAutoTidy, noteAutoTidyActivity,
   requestAutoTidyStop, runAutoTidy,
 } from '../libs/auto-tidy/runtime';
 import { recoverPendingAutoTidy } from '../libs/auto-tidy/executor';
@@ -196,8 +196,7 @@ let bookmarkOrganizerReady: Promise<void> | null = null;
 function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
   const task = operationQueue.then(async () => {
     await ensureAutoTidyRuntime();
-    const recovered = await recoverPendingAutoTidy();
-    if (recovered) await recordAutoTidyCooldown(recovered);
+    await recoverPendingAutoTidy();
     return operation();
   });
   operationQueue = task.then(

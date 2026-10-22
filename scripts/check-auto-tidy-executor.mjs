@@ -9,7 +9,7 @@ const { getAutoTidyLastResult } = await import('../libs/auto-tidy/journal.ts');
 const { getSessions, writeSessions } = await import('../libs/saved-pages/persistence.ts');
 const { createItemsSession } = await import('../libs/saved-pages/session-items.ts');
 const { reconcileTaskGroup, restoreTaskGroupBindings } = await import('../libs/tab-group-sync/sync.ts');
-const { AUTO_TIDY_RUNTIME_KEY, AUTO_TIDY_PENDING_KEY } = await import('../libs/auto-tidy/settings.ts');
+const { AUTO_TIDY_COOLDOWN_MS, AUTO_TIDY_RUNTIME_KEY, AUTO_TIDY_PENDING_KEY, AUTO_TIDY_RESULT_KEY } = await import('../libs/auto-tidy/settings.ts');
 
 const clone = (value) => structuredClone(value);
 const savedTab = (id, url = `https://example.test/${id}`) => ({
@@ -132,6 +132,17 @@ const savedBeforeStageWrite = await recoverPendingAutoTidy();
 assert.equal(savedBeforeStageWrite.records.length, 1);
 assert.equal(savedBeforeStageWrite.records[0].sessionId, (await getSessions())[0].id);
 assert.deepEqual(removes, [], 'phase-write interruption only reports persisted records');
+
+reset();
+failWrite = (items) => items[AUTO_TIDY_RESULT_KEY] !== undefined;
+await assert.rejects(() => executeAutoTidyBatch(1, [unit()], async () => true), /storage unavailable/);
+assert.equal(local[AUTO_TIDY_PENDING_KEY].stage, 'closing');
+assert.ok(session[AUTO_TIDY_RUNTIME_KEY].cooldownUntilByWindow['1'] > Date.now());
+failWrite = () => false;
+const completedRecovery = await recoverPendingAutoTidy();
+assert.equal(session[AUTO_TIDY_RUNTIME_KEY].cooldownUntilByWindow['1'], completedRecovery.completedAt + AUTO_TIDY_COOLDOWN_MS);
+assert.equal(local[AUTO_TIDY_PENDING_KEY], null);
+assert.equal(removes.length, 1, 'finishing recovery never repeats removal');
 
 reset([liveTab(1, 7), liveTab(2, 7)]);
 await bindGroup();

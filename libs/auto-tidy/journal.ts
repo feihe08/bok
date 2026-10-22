@@ -2,7 +2,9 @@ import { browser } from 'wxt/browser';
 import type { SavedSession } from '../saved-pages/model';
 import type { TaskGroupBinding } from '../tab-group-sync/model';
 import type { AutoTidyRecordReference, AutoTidyResult } from './model';
-import { AUTO_TIDY_PENDING_KEY, AUTO_TIDY_RESULT_KEY } from './settings';
+import {
+  AUTO_TIDY_COOLDOWN_MS, AUTO_TIDY_PENDING_KEY, AUTO_TIDY_RESULT_KEY, AUTO_TIDY_RUNTIME_KEY,
+} from './settings';
 
 export interface AutoTidyPendingUnit {
   key: string;
@@ -88,6 +90,18 @@ export async function writePendingAutoTidy(batch: AutoTidyPendingBatch): Promise
 }
 
 export async function finishPendingAutoTidy(result: AutoTidyResult): Promise<void> {
+  const runtime = (await browser.storage.session.get(AUTO_TIDY_RUNTIME_KEY))[AUTO_TIDY_RUNTIME_KEY];
+  if (!isRecord(runtime) || !isId(runtime.browserSessionId)) throw new Error('自动整理会话尚未就绪');
+  // Persist cooldown before clearing the journal, so a worker restart cannot skip it.
+  await browser.storage.session.set({
+    [AUTO_TIDY_RUNTIME_KEY]: {
+      ...runtime,
+      cooldownUntilByWindow: {
+        ...(isRecord(runtime.cooldownUntilByWindow) ? runtime.cooldownUntilByWindow : {}),
+        [result.windowId]: result.completedAt + AUTO_TIDY_COOLDOWN_MS,
+      },
+    },
+  });
   await browser.storage.local.set({
     [AUTO_TIDY_RESULT_KEY]: result,
     [AUTO_TIDY_PENDING_KEY]: null,
