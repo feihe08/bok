@@ -31,6 +31,7 @@ interface SaveSelectionOptions {
   openSavedPage: boolean;
   scope: 'selection' | 'tab-groups' | 'window';
   targetGroup?: { sessionId: string; groupId: string };
+  resaveBrowserGroupId?: number;
 }
 
 /**
@@ -80,6 +81,7 @@ export async function saveAndCloseTabGroup(tabId: number): Promise<SaveResult> {
   return saveAndCloseSelection(tab.windowId, tabs, {
     openSavedPage: false,
     scope: 'tab-groups',
+    resaveBrowserGroupId: tab.groupId,
   });
 }
 
@@ -149,7 +151,10 @@ async function saveAndCloseSelection(
   const allCapturable = selectedTabs
     .map((tab) => toCapturableTab(tab, internalPageUrls))
     .filter((tab): tab is CapturableTab => tab != null);
-  const preparedTaskGroups = await prepareTaskGroupsForSave(windowId);
+  const preparedTaskGroups = await prepareTaskGroupsForSave(
+    windowId,
+    options.resaveBrowserGroupId,
+  );
   let capturable = allCapturable.filter(
     (tab) => !preparedTaskGroups.excludedTabIds.has(tab.id),
   );

@@ -719,18 +719,39 @@ export async function adoptMovedTaskGroup(browserGroupId: number): Promise<boole
 }
 
 /**
- * Snapshot live synced groups before Bok closes a window. Their existing Bok
- * records remain the source of truth, so these tabs must not become a second
- * ordinary saved session. Bindings are removed only after Chrome closes them.
+ * Snapshot live synced groups before Bok closes tabs. Their existing Bok
+ * records remain the source of truth unless one group is explicitly being
+ * saved again as a new session. Bindings are removed only after Chrome closes
+ * the tabs.
  */
 export async function prepareTaskGroupsForSave(
   windowId: number,
+  resaveBrowserGroupId?: number,
 ): Promise<PreparedTaskGroupsForSave> {
+  const bindingsBeforeRestore = Object.values(await getBindings());
+  const resaveTabIds = new Set(
+    resaveBrowserGroupId === undefined
+      ? []
+      : (await browser.tabs.query({ groupId: resaveBrowserGroupId })).flatMap(
+          (tab) => tab.id == null ? [] : [tab.id],
+        ),
+  );
+  const resaveWasBound = bindingsBeforeRestore.some((binding) => {
+    if (binding.browserGroupId === resaveBrowserGroupId) return true;
+    const mappedTabIds = Object.keys(binding.savedTabIdByBrowserTabId).map(Number);
+    return (
+      mappedTabIds.length > 0 &&
+      mappedTabIds.every((tabId) => resaveTabIds.has(tabId))
+    );
+  });
   await restoreTaskGroupBindings();
 
   const initialBindings = await getBindings();
   for (const binding of Object.values(initialBindings)) {
-    if (binding.windowId === windowId) {
+    if (
+      binding.windowId === windowId &&
+      (!resaveWasBound || binding.browserGroupId !== resaveBrowserGroupId)
+    ) {
       await reconcileTaskGroup(binding.browserGroupId);
     }
   }
@@ -743,8 +764,10 @@ export async function prepareTaskGroupsForSave(
     try {
       const group = await browser.tabGroups.get(binding.browserGroupId);
       const tabs = await browser.tabs.query({ groupId: group.id });
-      for (const tab of tabs) {
-        if (tab.id != null) excludedTabIds.add(tab.id);
+      if (!resaveWasBound || group.id !== resaveBrowserGroupId) {
+        for (const tab of tabs) {
+          if (tab.id != null) excludedTabIds.add(tab.id);
+        }
       }
       bindingKeys.push(key);
     } catch {

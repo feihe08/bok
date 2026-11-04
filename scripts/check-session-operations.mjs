@@ -49,7 +49,10 @@ const {
   openSavedSession,
   rollbackOpenedSavedSession,
 } = await import('../libs/saved-pages/restore-tabs.ts');
-const { saveAndCloseTabToGroup } = await import('../libs/saved-pages/save-tabs.ts');
+const {
+  saveAndCloseTabGroup,
+  saveAndCloseTabToGroup,
+} = await import('../libs/saved-pages/save-tabs.ts');
 const { executeSavedPageCommand } = await import('../libs/saved-pages/operations.ts');
 
 const tab = (id, url = `https://${id}.example`) => ({
@@ -1406,6 +1409,184 @@ assert.equal(reused.reusedSyncedGroup, true);
 assert.equal(focusedWindowId, 5);
 assert.equal(activatedTabId, 620);
 assert.equal(attemptedCreate, false);
+
+await fakeBrowser.storage.session.set({ 'task-group-bindings': {} });
+await writeSessions([
+  session('recover-before-save-session', [
+    {
+      type: 'group',
+      group: group(
+        'recover-before-save-group',
+        [
+          tab('recover-before-save-first'),
+          tab('recover-before-save-second'),
+          tab('recover-before-save-missing'),
+        ],
+        { title: 'Recover before save' },
+      ),
+    },
+  ]),
+]);
+const recoverBeforeSaveTabs = [
+  {
+    id: 680,
+    index: 0,
+    windowId: 5,
+    groupId: 78,
+    url: 'https://recover-before-save-first.example',
+    title: 'recover-before-save-first',
+  },
+  {
+    id: 681,
+    index: 1,
+    windowId: 5,
+    groupId: 78,
+    url: 'https://recover-before-save-second.example',
+    title: 'recover-before-save-second',
+  },
+];
+let recoverBeforeSaveClosed = false;
+fakeBrowser.tabs.get = async () => recoverBeforeSaveTabs[0];
+fakeBrowser.tabGroups.get = async (id) => {
+  if (id === 78 && recoverBeforeSaveClosed) throw new Error('group closed');
+  return { id, windowId: 5, title: 'Recover before save', color: 'grey' };
+};
+fakeBrowser.tabGroups.query = async () => recoverBeforeSaveClosed
+  ? []
+  : [{ id: 78, windowId: 5, title: 'Recover before save', color: 'grey' }];
+fakeBrowser.tabs.query = async (query) => {
+  if (query.groupId === 78) return [...recoverBeforeSaveTabs];
+  if (query.windowId === 5) {
+    return [...recoverBeforeSaveTabs, { id: 679, index: 3, windowId: 5 }];
+  }
+  return [];
+};
+const createTabBeforeRecoverySave = fakeBrowser.tabs.create;
+const groupTabsBeforeRecoverySave = fakeBrowser.tabs.group;
+const removeTabsBeforeRecoverySave = fakeBrowser.tabs.remove;
+fakeBrowser.tabs.create = async (options) => {
+  const created = {
+    id: 682,
+    index: recoverBeforeSaveTabs.length,
+    windowId: 5,
+    groupId: -1,
+    url: options.url,
+  };
+  recoverBeforeSaveTabs.push(created);
+  return created;
+};
+fakeBrowser.tabs.group = async ({ tabIds }) => {
+  for (const tabId of tabIds) {
+    const recoveredTab = recoverBeforeSaveTabs.find((tab) => tab.id === tabId);
+    if (recoveredTab) recoveredTab.groupId = 78;
+  }
+  return 78;
+};
+const removedAfterRecovery = [];
+fakeBrowser.tabs.remove = async (ids) => {
+  const removedIds = Array.isArray(ids) ? ids : [ids];
+  removedAfterRecovery.push(...removedIds);
+  for (const tabId of removedIds) {
+    const index = recoverBeforeSaveTabs.findIndex((tab) => tab.id === tabId);
+    if (index >= 0) recoverBeforeSaveTabs.splice(index, 1);
+  }
+  recoverBeforeSaveClosed = recoverBeforeSaveTabs.length === 0;
+};
+let recoveredSaveResult;
+try {
+  recoveredSaveResult = await saveAndCloseTabGroup(680);
+} finally {
+  fakeBrowser.tabs.create = createTabBeforeRecoverySave;
+  fakeBrowser.tabs.group = groupTabsBeforeRecoverySave;
+  fakeBrowser.tabs.remove = removeTabsBeforeRecoverySave;
+}
+assert.deepEqual(recoveredSaveResult, { savedTabs: 0, savedGroups: 0, skipped: 2 });
+assert.equal((await getSessions()).length, 1, 'recovered groups must not create a new session');
+assert.deepEqual(removedAfterRecovery.sort(), [680, 681, 682]);
+
+const resaveSource = session('resave-source-session', [
+  {
+    type: 'group',
+    group: group(
+      'resave-source-group',
+      [tab('resave-source-tab', 'https://resave-source-old.example')],
+      { title: 'Resave group' },
+    ),
+  },
+]);
+await writeSessions([resaveSource]);
+await bindOpenedTaskGroups('resave-source-session', [
+  {
+    savedGroupId: 'resave-source-group',
+    browserGroupId: 77,
+    windowId: 4,
+    openedTabIdBySavedTabId: { 'resave-source-tab': 699 },
+  },
+]);
+const storedResaveSource = await getSavedSession('resave-source-session');
+const resavedBrowserTab = {
+  id: 699,
+  index: 0,
+  windowId: 5,
+  groupId: 79,
+  url: 'https://resave-source-new.example',
+  title: 'Resaved live tab',
+};
+let resavedGroupClosed = false;
+fakeBrowser.tabs.get = async () => resavedBrowserTab;
+fakeBrowser.tabGroups.get = async (id) => {
+  if (id === 77) throw new Error('group moved');
+  if (id === 79 && resavedGroupClosed) throw new Error('group closed');
+  return { id, windowId: 5, title: 'Resave group', color: 'blue' };
+};
+fakeBrowser.tabGroups.query = async () => [
+  { id: 79, windowId: 5, title: 'Resave group', color: 'blue' },
+];
+fakeBrowser.tabs.query = async (query) => {
+  if (query.groupId === 79) return resavedGroupClosed ? [] : [resavedBrowserTab];
+  if (query.windowId === 5) {
+    return [resavedBrowserTab, { id: 698, index: 1, windowId: 5 }];
+  }
+  return [];
+};
+const removeTabsBeforeResave = fakeBrowser.tabs.remove;
+fakeBrowser.tabs.remove = async (ids) => {
+  await removeTabsBeforeResave(ids);
+  if ((Array.isArray(ids) ? ids : [ids]).includes(699)) resavedGroupClosed = true;
+};
+const resaveStartedAt = Date.now();
+let resaveResult;
+try {
+  resaveResult = await saveAndCloseTabGroup(699);
+} finally {
+  fakeBrowser.tabs.remove = removeTabsBeforeResave;
+}
+assert.deepEqual(resaveResult, { savedTabs: 1, savedGroups: 1, skipped: 0 });
+const sessionsAfterResave = await getSessions();
+assert.equal(sessionsAfterResave.length, 2);
+assert.deepEqual(
+  await getSavedSession('resave-source-session'),
+  storedResaveSource,
+  'manual group resave must not write the live snapshot back to its source session',
+);
+const resavedSession = sessionsAfterResave.find(
+  (item) => item.id !== 'resave-source-session',
+);
+assert.ok(resavedSession.createdAt >= resaveStartedAt);
+assert.deepEqual(
+  resavedSession.items[0].group.tabs.map((item) => ({
+    url: item.url,
+    title: item.title,
+  })),
+  [{ url: 'https://resave-source-new.example', title: 'Resaved live tab' }],
+);
+assert.equal(
+  (await fakeBrowser.storage.session.get('task-group-bindings'))[
+    'task-group-bindings'
+  ]['resave-source-session:resave-source-group'],
+  undefined,
+  'manual group resave must clear the source runtime binding after Chrome closes it',
+);
 
 await writeSessions([
   session('bound-source-session', [

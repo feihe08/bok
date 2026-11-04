@@ -241,6 +241,10 @@ function getContentTitle(archiveView: ArchiveView, taskFilter: TaskFilter): stri
   return taskFilter === 'all' ? '全部标签' : `${taskLabel} 任务`;
 }
 
+function resetContentScroll() {
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
 function normalizeSearchText(value: string): string {
   return value.normalize('NFKC').toLowerCase();
 }
@@ -619,6 +623,22 @@ export default function BokPage() {
   }, []);
 
   useEffect(() => {
+    function showCurrentView() {
+      if (document.visibilityState !== 'visible') return;
+      setArchiveView('current');
+      resetContentScroll();
+    }
+
+    showCurrentView();
+    document.addEventListener('visibilitychange', showCurrentView);
+    window.addEventListener('focus', showCurrentView);
+    return () => {
+      document.removeEventListener('visibilitychange', showCurrentView);
+      window.removeEventListener('focus', showCurrentView);
+    };
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
 
     async function load() {
@@ -851,6 +871,16 @@ export default function BokPage() {
         block: 'start',
       });
     });
+  }
+
+  function selectArchiveView(view: ArchiveView) {
+    setArchiveView(view);
+    resetContentScroll();
+  }
+
+  function selectTaskFilter(filter: TaskFilter) {
+    setTaskFilter(filter);
+    resetContentScroll();
   }
 
   function toggleSession(sessionId: string) {
@@ -2411,7 +2441,7 @@ export default function BokPage() {
                     <button
                       type="button"
                       aria-pressed={archiveView === view.value}
-                      onClick={() => setArchiveView(view.value)}
+                      onClick={() => selectArchiveView(view.value)}
                     >
                       <span className="filter-list__label">
                         <span className="filter-list__icon">
@@ -2440,7 +2470,7 @@ export default function BokPage() {
                       <button
                         type="button"
                         aria-pressed={taskFilter === filter.value}
-                        onClick={() => setTaskFilter(filter.value)}
+                        onClick={() => selectTaskFilter(filter.value)}
                       >
                         <span className="filter-list__label">
                           {filter.value === 'all' ? (
