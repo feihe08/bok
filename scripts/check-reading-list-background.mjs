@@ -100,20 +100,24 @@ const tabsById = new Map();
 const createdTabs = [];
 const updatedTabs = [];
 const updatedWindows = [];
+const popupWindows = [];
+const normalWindowCreates = [];
 const removedTabs = [];
 let allTabsQueryCalls = 0;
 let tabGetCalls = 0;
+let normalWindows = [];
+let lastFocusedNormalWindowId;
 
 fakeBrowser.tabs.get = async (tabId) => {
   tabGetCalls += 1;
   return tabsById.get(tabId);
 };
 fakeBrowser.tabs.query = async (query) => {
-  if (query.url) {
-    return [...tabsById.values()].filter((tab) => tab.url === query.url);
-  }
   if (Object.keys(query).length === 0) allTabsQueryCalls += 1;
-  return [...tabsById.values()];
+  return [...tabsById.values()].filter((tab) =>
+    (query.url === undefined || tab.url === query.url) &&
+    (query.windowId === undefined || tab.windowId === query.windowId) &&
+    (query.windowType === undefined || (tab.windowType ?? 'normal') === query.windowType));
 };
 fakeBrowser.tabs.create = async (details) => {
   const tab = {
@@ -142,10 +146,32 @@ fakeBrowser.tabs.remove = async (tabId) => {
 fakeBrowser.windows.update = async (windowId, details) => {
   updatedWindows.push({ windowId, details });
 };
+fakeBrowser.windows.getAll = async ({ windowTypes } = {}) =>
+  normalWindows.filter((window) =>
+    windowTypes === undefined || windowTypes.includes(window.type));
+fakeBrowser.windows.getLastFocused = async () =>
+  normalWindows.find((window) => window.id === lastFocusedNormalWindowId);
+fakeBrowser.windows.create = async (details) => {
+  if (details.type === 'popup') {
+    popupWindows.push(details);
+    return { id: 500 + popupWindows.length, ...details };
+  }
+  normalWindowCreates.push(details);
+  const windowId = 800 + normalWindowCreates.length;
+  const tab = {
+    id: 9_000 + normalWindowCreates.length,
+    windowId,
+    groupId: -1,
+    url: details.url,
+  };
+  tabsById.set(tab.id, tab);
+  return { id: windowId, type: 'normal', focused: true, tabs: [tab] };
+};
 const {
   addReadingListTabSnapshot,
   executeReadingListCommand,
 } = await import('../libs/reading-list/operations.ts');
+const { openOrFocusSavedPage } = await import('../libs/saved-pages/save-tabs.ts');
 const { getReadingListItems } = await import('../libs/reading-list/store.ts');
 const { isReadingListCommand } = await import('../libs/reading-list/messages.ts');
 await import('../entrypoints/background.ts');
@@ -473,6 +499,126 @@ for (const restoreBok of [false, true]) {
   await waitForAsyncWork(20_000);
   assert.equal(allTabsQueryCalls, queriesBeforeBusyRestore + 1, 'later events must not restart the check');
 }
+
+tabsById.clear();
+popupWindows.length = 0;
+for (let index = 0; index < 29; index += 1) {
+  tabsById.set(4_000 + index, {
+    id: 4_000 + index,
+    windowId: 41,
+    groupId: -1,
+  });
+}
+for (let index = 0; index < 10; index += 1) {
+  tabsById.set(4_100 + index, {
+    id: 4_100 + index,
+    windowId: 41,
+    groupId: 7,
+  });
+}
+const ignoredGroupedTab = { id: 4_200, windowId: 41, groupId: 7 };
+tabsById.set(ignoredGroupedTab.id, ignoredGroupedTab);
+tabCreated.emit(ignoredGroupedTab);
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 0, 'tabs inside browser groups must not count');
+
+const thresholdTab = { id: 4_029, windowId: 41, groupId: -1 };
+tabsById.set(thresholdTab.id, thresholdTab);
+tabCreated.emit(thresholdTab);
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 1, 'the 30th ungrouped tab must show a reminder');
+assert.deepEqual(
+  Object.fromEntries(new URL(popupWindows[0].url).searchParams),
+  { windowId: '41', count: '30' },
+);
+
+const aboveThresholdTab = { id: 4_030, windowId: 41, groupId: -1 };
+tabsById.set(aboveThresholdTab.id, aboveThresholdTab);
+tabCreated.emit(aboveThresholdTab);
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 2, 'each new ungrouped tab at or above the limit must remind');
+assert.deepEqual(
+  Object.fromEntries(new URL(popupWindows[1].url).searchParams),
+  { windowId: '41', count: '31' },
+);
+
+for (const [id, url] of [
+  [4_032, savedPageUrl + '?sessionId=today'],
+  [4_033, 'chrome-extension://bok/bookmark-manager.html#bok-inbox-default-folder-marker'],
+]) {
+  const openedBokTab = { id, windowId: 41, groupId: -1, url };
+  tabsById.set(openedBokTab.id, openedBokTab);
+  tabCreated.emit(openedBokTab);
+  await waitForAsyncWork(100);
+}
+assert.equal(popupWindows.length, 2, 'opening a Bok page must not trigger another reminder');
+
+const groupedAfterCreation = { id: 4_031, windowId: 41, groupId: -1 };
+tabsById.set(groupedAfterCreation.id, groupedAfterCreation);
+tabCreated.emit(groupedAfterCreation);
+groupedAfterCreation.groupId = 8;
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 2, 'a newly opened tab grouped before the check must not count');
+
+const ordinaryTabAfterBok = { id: 4_034, windowId: 41, groupId: -1 };
+tabsById.set(ordinaryTabAfterBok.id, ordinaryTabAfterBok);
+tabCreated.emit(ordinaryTabAfterBok);
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 3, 'an ordinary new tab must still remind after Bok pages open');
+assert.deepEqual(
+  Object.fromEntries(new URL(popupWindows[2].url).searchParams),
+  { windowId: '41', count: '34' },
+  'Bok pages must count toward the total without becoming reminder triggers',
+);
+
+for (let index = 0; index < 29; index += 1) {
+  tabsById.set(5_000 + index, { id: 5_000 + index, windowId: 42, groupId: -1 });
+}
+for (const id of [5_029, 5_030]) {
+  const tab = { id, windowId: 42, groupId: -1 };
+  tabsById.set(id, tab);
+  tabCreated.emit(tab);
+}
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 4, 'a burst of new tabs must remind once');
+
+for (let index = 0; index < 30; index += 1) {
+  const tab = { id: 6_000 + index, windowId: 43, groupId: -1, windowType: 'popup' };
+  tabsById.set(tab.id, tab);
+  if (index === 29) tabCreated.emit(tab);
+}
+await waitForAsyncWork(100);
+assert.equal(popupWindows.length, 4, 'popup windows must not trigger tab reminders');
+
+tabsById.clear();
+normalWindows = [
+  { id: 46, type: 'normal', focused: false },
+  { id: 47, type: 'normal', focused: false },
+];
+lastFocusedNormalWindowId = 47;
+tabsById.set(8_100, { id: 8_100, windowId: 47, groupId: -1, url: savedPageUrl });
+const createdBeforeSameWindowOpen = createdTabs.length;
+await openOrFocusSavedPage(46, { stayInPreferredWindow: true });
+assert.equal(createdTabs.length, createdBeforeSameWindowOpen + 1);
+assert.equal(createdTabs.at(-1).windowId, 46, 'a valid source window must get its own Bok tab');
+assert.deepEqual(updatedWindows.at(-1), { windowId: 46, details: { focused: true } });
+
+tabsById.clear();
+const createdBeforeLastFocusedOpen = createdTabs.length;
+await openOrFocusSavedPage(999, { stayInPreferredWindow: true });
+assert.equal(createdTabs.length, createdBeforeLastFocusedOpen + 1);
+assert.equal(createdTabs.at(-1).windowId, 47, 'a closed source must fall back to the last focused normal window');
+assert.deepEqual(updatedWindows.at(-1), { windowId: 47, details: { focused: true } });
+
+tabsById.clear();
+normalWindows = [];
+lastFocusedNormalWindowId = undefined;
+const normalCreatesBeforeClosedSource = normalWindowCreates.length;
+await openOrFocusSavedPage(999, { stayInPreferredWindow: true });
+assert.equal(normalWindowCreates.length, normalCreatesBeforeClosedSource + 1);
+assert.equal(normalWindowCreates.at(-1).type, 'normal');
+assert.equal(normalWindowCreates.at(-1).url, savedPageUrl);
+assert.equal(updatedTabs.at(-1).details.pinned, true);
 
 tabsById.clear();
 const createdBeforeActionClick = createdTabs.length;

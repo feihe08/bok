@@ -88,12 +88,34 @@ export async function saveAndCloseTabGroup(tabId: number): Promise<SaveResult> {
 /** Open Bok once, or focus the existing Bok tab when it is already open. */
 export async function openOrFocusSavedPage(
   preferredWindowId?: number,
+  options: { stayInPreferredWindow?: boolean } = {},
 ): Promise<void> {
   const savedPageUrl = browser.runtime.getURL('/saved.html');
   const existing = await browser.tabs.query({ url: savedPageUrl });
-  const reusable =
-    existing.find((tab) => tab.windowId === preferredWindowId && tab.id != null) ??
-    existing.find((tab) => tab.id != null);
+  let targetWindowId = preferredWindowId;
+  let reusable;
+  if (options.stayInPreferredWindow) {
+    const normalWindows = await browser.windows.getAll({ windowTypes: ['normal'] });
+    const normalWindowIds = new Set(normalWindows.flatMap((window) =>
+      window.id == null ? [] : [window.id]));
+    const preferredIsNormal = preferredWindowId != null &&
+      normalWindowIds.has(preferredWindowId);
+    const lastFocusedNormalWindow = preferredIsNormal
+      ? undefined
+      : await browser.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
+    reusable = preferredIsNormal
+      ? existing.find((tab) => tab.windowId === preferredWindowId && tab.id != null)
+      : existing.find((tab) => normalWindowIds.has(tab.windowId) && tab.id != null);
+    targetWindowId = preferredIsNormal
+      ? preferredWindowId
+      : lastFocusedNormalWindow?.id != null && normalWindowIds.has(lastFocusedNormalWindow.id)
+        ? lastFocusedNormalWindow.id
+        : normalWindows[0]?.id;
+  } else {
+    reusable =
+      existing.find((tab) => tab.windowId === preferredWindowId && tab.id != null) ??
+      existing.find((tab) => tab.id != null);
+  }
 
   if (reusable?.id != null) {
     await browser.windows.update(reusable.windowId, { focused: true });
@@ -101,14 +123,34 @@ export async function openOrFocusSavedPage(
     return;
   }
 
+  if (options.stayInPreferredWindow && targetWindowId == null) {
+    const createdWindow = await browser.windows.create({
+      url: savedPageUrl,
+      type: 'normal',
+      focused: true,
+    });
+    if (!createdWindow) throw new Error('Failed to create a normal window for Bok');
+    const created = createdWindow.tabs?.[0] ??
+      (createdWindow.id == null
+        ? undefined
+        : (await browser.tabs.query({ windowId: createdWindow.id }))[0]);
+    if (created?.id != null) {
+      await browser.tabs.update(created.id, { active: true, pinned: true });
+    }
+    return;
+  }
+
   const created = await browser.tabs.create({
-    ...(preferredWindowId == null ? {} : { windowId: preferredWindowId }),
+    ...(targetWindowId == null ? {} : { windowId: targetWindowId }),
     url: savedPageUrl,
     active: true,
     pinned: true,
   });
   if (created.id != null && created.groupId !== TAB_GROUP_ID_NONE) {
     await browser.tabs.ungroup(created.id);
+  }
+  if (options.stayInPreferredWindow && targetWindowId != null) {
+    await browser.windows.update(targetWindowId, { focused: true });
   }
 }
 

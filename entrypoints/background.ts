@@ -102,6 +102,8 @@ const PAGE_CONTEXTS = [
 ] as const;
 const ACTION_DEFAULT_TITLE = '保存并关闭全部标签';
 const READING_LIST_FEEDBACK_DURATION_MS = 2_500;
+const TAB_LIMIT_REMINDER_THRESHOLD = 30;
+const TAB_LIMIT_REMINDER_DELAY_MS = 100;
 
 const CONTEXT_MENU_COMMANDS = [
   { id: OPEN_BOK_MENU_ID, title: '打开 Bok' },
@@ -184,6 +186,8 @@ let savedPageStartupCheckTimer: ReturnType<typeof setTimeout> | undefined;
 let savedPageStartupCheckDeadline: number | undefined;
 const readingListFeedbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const readingListFeedbackTokens = new Map<number, object>();
+const pendingCreatedTabIdsByWindow = new Map<number, Set<number>>();
+const tabLimitReminderTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const pendingTaskGroupAdoptionIds = new Set<number>();
 const pendingTaskGroupIds = new Set<number>();
 const pendingTaskTabIds = new Set<number>();
@@ -505,12 +509,13 @@ async function triggerDailyBookmarkBackup(): Promise<void> {
 
 function isBokPageUrl(url: string | undefined): boolean {
   if (!url) return false;
+  const pageUrl = url.split(/[?#]/, 1)[0];
   return new Set([
     browser.runtime.getURL('/saved.html'),
     browser.runtime.getURL('/reading-list.html'),
     browser.runtime.getURL('/bookmark-manager.html'),
     browser.runtime.getURL('/options.html'),
-  ]).has(url);
+  ]).has(pageUrl);
 }
 
 async function installContextMenus(): Promise<void> {
@@ -683,6 +688,45 @@ function scheduleGroupBindingRestore(): void {
   }, GROUP_BINDING_RESTORE_DEBOUNCE_MS);
 }
 
+function scheduleTabLimitReminder(windowId: number, tabId: number | undefined): void {
+  if (!Number.isSafeInteger(windowId) || windowId < 0) return;
+  if (tabId == null) return;
+  const createdTabIds = pendingCreatedTabIdsByWindow.get(windowId) ?? new Set();
+  createdTabIds.add(tabId);
+  pendingCreatedTabIdsByWindow.set(windowId, createdTabIds);
+  const currentTimer = tabLimitReminderTimers.get(windowId);
+  if (currentTimer !== undefined) clearTimeout(currentTimer);
+  tabLimitReminderTimers.set(windowId, setTimeout(() => {
+    tabLimitReminderTimers.delete(windowId);
+    void showTabLimitReminder(windowId).catch((error) => {
+      console.error('[bok] failed to show tab limit reminder', error);
+    });
+  }, TAB_LIMIT_REMINDER_DELAY_MS));
+}
+
+async function showTabLimitReminder(windowId: number): Promise<void> {
+  const createdTabIds = pendingCreatedTabIdsByWindow.get(windowId) ?? new Set();
+  pendingCreatedTabIdsByWindow.delete(windowId);
+  const tabs = await browser.tabs.query({ windowId, windowType: 'normal' });
+  const ungroupedTabs = tabs.filter((tab) => tab.groupId == null || tab.groupId === -1);
+  const openedUngroupedTab = ungroupedTabs.some((tab) =>
+    tab.id != null &&
+    createdTabIds.has(tab.id) &&
+    !isBokPageUrl(tab.pendingUrl || tab.url));
+  if (!openedUngroupedTab || ungroupedTabs.length < TAB_LIMIT_REMINDER_THRESHOLD) return;
+
+  const url = new URL(browser.runtime.getURL('/tab-limit.html'));
+  url.searchParams.set('windowId', String(windowId));
+  url.searchParams.set('count', String(ungroupedTabs.length));
+  await browser.windows.create({
+    url: url.toString(),
+    type: 'popup',
+    focused: true,
+    width: 420,
+    height: 280,
+  });
+}
+
 export default defineBackground(() => {
   registerBookmarkDefaultFolderListeners();
   void recoverDefaultBookmarkFolderMarkers().catch((error) => {
@@ -747,6 +791,7 @@ export default defineBackground(() => {
 
   browser.tabs.onCreated.addListener((tab) => {
     scheduleSavedPageStartupCheck();
+    scheduleTabLimitReminder(tab.windowId, tab.id);
     noteAutoTidyActivity(enqueueOperation, { tabId: tab.id, groupId: tab.groupId });
   });
 

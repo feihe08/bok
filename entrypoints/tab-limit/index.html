@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script src="/theme-bootstrap.js"></script>
+    <link rel="icon" href="/bok.svg" />
+    <title>Bok 提醒</title>
+    <script type="module" src="./main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <div class="brand">
+        <img src="/bok.svg" alt="" />
+        <span>Bok</span>
+      </div>
+      <h1>标签页已经很多了</h1>
+      <p>
+        当前窗口已有 <strong id="tab-count">30</strong> 个未分组标签页。用 Bok
+        保存并关闭暂时不用的页面。
+      </p>
+      <p class="hint">达到 30 个时提醒；标签组里的页面不计入总数。</p>
+      <p id="error" class="error" role="alert" hidden>无法打开 Bok，请重试。</p>
+      <div class="actions">
+        <button id="later" class="secondary" type="button">稍后</button>
+        <button id="open-bok" type="button">打开 Bok</button>
+      </div>
+    </main>
+  </body>
+</html>
