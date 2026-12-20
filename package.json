@@ -2,7 +2,7 @@
   "name": "bok",
   "description": "Save, organize, and restore Chrome tabs, reading list, and bookmarks.",
   "private": true,
-  "version": "0.0.21",
+  "version": "0.0.22",
   "type": "module",
   "scripts": {
     "dev": "mkdir -p \"$HOME/Library/Application Support/bok-test-chrome\" && wxt",
