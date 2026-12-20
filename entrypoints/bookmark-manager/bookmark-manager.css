@@ -1360,7 +1360,7 @@ button {
 
   .bookmark-notice {
     right: 14px;
-    bottom: max(14px, env(safe-area-inset-bottom));
+    bottom: 14px;
     max-width: calc(100vw - 28px);
     flex-wrap: wrap;
   }
@@ -1372,20 +1372,6 @@ button {
 
   .bookmark-dialog__footer button {
     min-height: 44px;
-  }
-}
-
-@media (pointer: coarse) {
-  .action-menu__trigger,
-  .bookmark-toolbar-button,
-  .bookmark-column-row__main {
-    min-height: 44px;
-  }
-
-  .bookmark-row__actions,
-  .bookmark-column-row__actions {
-    opacity: 1;
-    pointer-events: auto;
   }
 }
 

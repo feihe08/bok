@@ -59,6 +59,7 @@ async function createSnapshot(
   snapshot: BookmarkSnapshot,
   parentId: string,
   index?: number,
+  onRootCreated?: (root: BookmarkNode) => void,
 ): Promise<BookmarkNode> {
   const created = (await browser.bookmarks.create({
     parentId,
@@ -66,6 +67,7 @@ async function createSnapshot(
     title: snapshot.title,
     ...(snapshot.url == null ? {} : { url: snapshot.url }),
   })) as BookmarkNode;
+  onRootCreated?.(created);
 
   if (snapshot.url == null) {
     for (const child of snapshot.children ?? []) {
@@ -229,7 +231,25 @@ export async function restoreLastBookmarkOperation(): Promise<BookmarkUndoResult
   }
 
   if (undo.type !== 'delete' || !undo.node) return null;
-  const restored = await createSnapshot(undo.node, undo.parentId, undo.index);
+  let createdRoot: BookmarkNode | null = null;
+  let restored: BookmarkNode;
+  try {
+    restored = await createSnapshot(
+      undo.node,
+      undo.parentId,
+      undo.index,
+      (root) => {
+        createdRoot = root;
+      },
+    );
+  } catch (error) {
+    if (createdRoot) {
+      await browser.bookmarks
+        .removeTree((createdRoot as BookmarkNode).id)
+        .catch(() => undefined);
+    }
+    throw error;
+  }
   await browser.storage.session.remove(BOOKMARK_UNDO_KEY);
   return { type: 'delete', nodeId: restored.id };
 }

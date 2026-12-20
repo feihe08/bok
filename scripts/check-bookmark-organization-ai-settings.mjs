@@ -134,7 +134,7 @@ await fakeBrowser.storage.local.set({
 });
 operations.length = 0;
 await ai.saveBookmarkOrganizationAiSettings(null, first);
-assert.deepEqual(operations, []);
-assert.equal(grantedOrigins.has('https://api.example.com/*'), true);
+assert.deepEqual(operations, [['remove', 'https://api.example.com/*']]);
+assert.equal(grantedOrigins.has('https://api.example.com/*'), false);
 
 console.log('bookmark organization AI settings checks passed');

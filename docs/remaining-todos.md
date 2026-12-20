@@ -39,9 +39,6 @@
 
 ## 工程与发布整理
 
-- 已移除模板遗留的 Google 页面 content script，生产包不再声明无用的站点访问。
-- 清理不再由保存页入口使用的旧 UI 文件，例如 `App.tsx` 和 `InlineEditor.tsx`；
-  `ActionMenu.tsx` 已由书签管理页复用。
-- 更新包名、版本号、描述和 README，替换 starter 项目信息，形成可发布元数据。
+- 已移除模板遗留的 Google 页面 content script、旧保存页 UI 文件（`App.tsx`、`InlineEditor.tsx`、`style.css`）及停用的 Cloudflare Worker 链路，并更新包元数据与 README。
 - 设置页已提供自动归档周期、机器名称、备份目录、立即备份和数据导入入口；后续新增
   设置时继续纳入版本化设置备份。

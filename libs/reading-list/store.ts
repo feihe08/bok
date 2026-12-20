@@ -2,7 +2,6 @@ import type { ReadingListItem } from './model.ts';
 import { getReadingListItems, writeReadingList } from './persistence.ts';
 
 export { getReadingListItems } from './persistence.ts';
-export { getReadingListItems as getReadingList } from './persistence.ts';
 
 export interface SaveReadingListItemInput {
   url: string;
@@ -60,9 +59,6 @@ export async function deleteReadingListItem(itemId: string): Promise<void> {
   }
   await writeReadingList(items.filter((item) => item.id !== itemId));
 }
-
-export const saveReadingListItem = addReadingListItem;
-export const removeReadingListItem = deleteReadingListItem;
 
 export async function getRandomReadingListItem(): Promise<ReadingListItem | null> {
   const items = await getReadingListItems();

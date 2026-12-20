@@ -1641,29 +1641,6 @@ button {
   }
 }
 
-@media (hover: none), (pointer: coarse) {
-  .group-open-button,
-  .group-more__trigger {
-    min-height: 44px;
-  }
-
-  .group-more__trigger {
-    width: 44px;
-  }
-
-  .tab-row {
-    padding-inline-end: 76px;
-  }
-
-  .tab-actions {
-    inset-inline-start: auto;
-    inset-inline-end: 8px;
-    background: transparent;
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

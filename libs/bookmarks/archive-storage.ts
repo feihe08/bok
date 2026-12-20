@@ -18,6 +18,24 @@ interface BookmarkArchiveBackupFile {
   archiveStore: BookmarkArchiveStore;
 }
 
+const BOOKMARK_ARCHIVE_STORE_LOCK = 'bok-bookmark-archive-store';
+let archiveStoreFallbackQueue = Promise.resolve();
+
+export async function withBookmarkArchiveStoreLock<T>(
+  task: () => Promise<T>,
+): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  if (locks && typeof locks.request === 'function') {
+    return (await locks.request(BOOKMARK_ARCHIVE_STORE_LOCK, () => task())) as T;
+  }
+  const result = archiveStoreFallbackQueue.then(() => task());
+  archiveStoreFallbackQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 export function emptyBookmarkArchiveStore(): BookmarkArchiveStore {
   return { schemaVersion: 1, revision: 0, archives: [] };
 }
@@ -200,35 +218,37 @@ export async function importBookmarkArchiveJson(
     throw new Error('导入文件不是合法 JSON');
   }
   const importedStore = parseBookmarkArchiveBackup(raw);
-  const currentStore = await readBookmarkArchiveStore();
-  const importedArchives = importedStore.archives.map(
-    (record): BookmarkArchiveRecord => ({
-      id: crypto.randomUUID(),
-      archivedAt: record.archivedAt,
-      status: 'archived',
-      source: record.source,
-      root: record.root,
-      fingerprint: record.fingerprint,
-      counts: record.counts,
-    }),
-  );
-  const nextStore = nextBookmarkArchiveStore(currentStore, [
-    ...importedArchives,
-    ...currentStore.archives,
-  ]);
-  await browser.storage.local.set({
-    [BOOKMARK_ARCHIVE_IMPORT_BACKUP_KEY]: {
-      capturedAt: Date.now(),
-      value: currentStore,
-    },
-    [BOOKMARK_ARCHIVE_STORE_KEY]: nextStore,
+  return withBookmarkArchiveStoreLock(async () => {
+    const currentStore = await readBookmarkArchiveStore();
+    const importedArchives = importedStore.archives.map(
+      (record): BookmarkArchiveRecord => ({
+        id: crypto.randomUUID(),
+        archivedAt: record.archivedAt,
+        status: 'archived',
+        source: record.source,
+        root: record.root,
+        fingerprint: record.fingerprint,
+        counts: record.counts,
+      }),
+    );
+    const nextStore = nextBookmarkArchiveStore(currentStore, [
+      ...importedArchives,
+      ...currentStore.archives,
+    ]);
+    await browser.storage.local.set({
+      [BOOKMARK_ARCHIVE_IMPORT_BACKUP_KEY]: {
+        capturedAt: Date.now(),
+        value: currentStore,
+      },
+      [BOOKMARK_ARCHIVE_STORE_KEY]: nextStore,
+    });
+    return {
+      kind: 'bookmark-archive',
+      importedArchives: importedArchives.length,
+      importedBookmarks: importedArchives.reduce(
+        (count, record) => count + record.counts.bookmarks,
+        0,
+      ),
+    };
   });
-  return {
-    kind: 'bookmark-archive',
-    importedArchives: importedArchives.length,
-    importedBookmarks: importedArchives.reduce(
-      (count, record) => count + record.counts.bookmarks,
-      0,
-    ),
-  };
 }

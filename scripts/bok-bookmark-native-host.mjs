@@ -9,6 +9,8 @@ const socketPath =
   process.env.BOK_BOOKMARK_SOCKET_PATH ??
   join(tmpdir(), `bok-bookmarks-${process.getuid?.() ?? 'user'}.sock`);
 const pending = new Map();
+const activeSockets = new Set();
+let ownedSocketId = null;
 let input = Buffer.alloc(0);
 const MAX_LOCAL_REQUEST_BYTES = 1024 * 1024;
 const CLIENT_TIMEOUT_MS = 30_000;
@@ -77,6 +79,7 @@ async function prepareSocket() {
 await prepareSocket();
 
 const server = createServer((socket) => {
+  activeSockets.add(socket);
   socket.setEncoding('utf8');
   socket.setTimeout(CLIENT_TIMEOUT_MS, () => {
     socket.end(`${JSON.stringify({ ok: false, error: 'Request timed out' })}\n`);
@@ -109,20 +112,56 @@ const server = createServer((socket) => {
     }
   });
   socket.on('close', () => {
+    activeSockets.delete(socket);
     for (const [id, pendingSocket] of pending) {
       if (pendingSocket === socket) pending.delete(id);
     }
   });
 });
 
-server.listen(socketPath, () => chmodSync(socketPath, 0o600));
+server.listen(socketPath, () => {
+  chmodSync(socketPath, 0o600);
+  const stat = lstatSync(socketPath);
+  ownedSocketId = { dev: stat.dev, ino: stat.ino };
+});
 process.stdin.on('data', readChromeMessages);
-process.stdin.on('end', () => server.close());
+process.stdin.on('end', () => {
+  for (const socket of [...activeSockets]) {
+    let wasPending = false;
+    for (const [id, pendingSocket] of [...pending]) {
+      if (pendingSocket === socket) {
+        pending.delete(id);
+        wasPending = true;
+      }
+    }
+    if (wasPending) {
+      socket.unref();
+      socket.end(
+        `${JSON.stringify({ ok: false, error: 'Chrome disconnected' })}\n`,
+        () => socket.destroy(),
+      );
+    } else {
+      socket.destroy();
+    }
+  }
+  server.close();
+});
 process.stdin.resume();
 
 function cleanup() {
+  if (!ownedSocketId) return;
+  const expected = ownedSocketId;
+  ownedSocketId = null;
   try {
-    if (existsSync(socketPath) && lstatSync(socketPath).isSocket()) unlinkSync(socketPath);
+    if (!existsSync(socketPath)) return;
+    const current = lstatSync(socketPath);
+    if (
+      current.isSocket() &&
+      current.dev === expected.dev &&
+      current.ino === expected.ino
+    ) {
+      unlinkSync(socketPath);
+    }
   } catch {
     // Chrome is already shutting the host down.
   }

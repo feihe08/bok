@@ -1355,21 +1355,16 @@ export default function BokPage() {
     setChangingGroupId(group.id);
 
     try {
-      const result = await runCommand({
+      await runCommand({
         type: 'bok/set-group-task-status',
         sessionId: group.sessionId,
         groupId: group.id,
         status,
       });
       const label = status === null ? '已取消任务标记' : `已标记为 ${status === 'todo' ? 'Todo' : status === 'doing' ? 'Doing' : 'Done'}`;
-      const convertedGroup = result && 'groupTitle' in result ? result : undefined;
       setActionNotice({
         type: 'success',
-        message: convertedGroup
-          ? convertedGroup.renamed
-            ? `${label}；名称重复，已重命名为“${convertedGroup.groupTitle}”并转换为标签组`
-            : `${label}，并已转换为标签组`
-          : label,
+        message: label,
       });
     } catch (error) {
       showCommandError('更新任务状态', error);
@@ -1722,22 +1717,11 @@ export default function BokPage() {
       const reusedSyncedGroup = Boolean(
         result && 'reusedSyncedGroup' in result && result.reusedSyncedGroup,
       );
-      const convertedGroup =
-        result && 'convertedGroup' in result ? result.convertedGroup : undefined;
-      const conversionMessage = convertedGroup
-        ? convertedGroup.renamed
-          ? `名称重复，已重命名为“${convertedGroup.groupTitle}”并转换为标签组`
-          : '已转换为标签组'
-        : '';
       setActionNotice({
         type: 'success',
-        message: convertedGroup
-          ? reusedSyncedGroup
-            ? `${conversionMessage}；已切换到打开中的同步标签组，未创建重复标签。`
-            : `${conversionMessage}，并打开 ${openedTabs} 个标签；保存记录仍保留。`
-          : reusedSyncedGroup
-            ? '已切换到打开中的同步标签组，未创建重复标签。'
-            : `已打开 ${openedTabs} 个标签，保存记录仍保留。`,
+        message: reusedSyncedGroup
+          ? '已切换到打开中的同步标签组，未创建重复标签。'
+          : `已打开 ${openedTabs} 个标签，保存记录仍保留。`,
         persistent: true,
       });
     } catch (error) {

@@ -3,14 +3,12 @@ import type {
   SavedPagesAutoArchivePeriod,
 } from './model.ts';
 import { isSavedPagesAutoArchivePeriod } from './model.ts';
-import type { ImportSessionsResult } from './persistence.ts';
 import type { ConvertGroupResult } from './store.ts';
 
 export type OpenMode = 'tabs' | 'tab-group';
 export type OpenDestination = 'current-window' | 'new-window';
 
 export type SavedPageCommand =
-  | { type: 'bok/import-sessions'; json: string }
   | {
       type: 'bok/set-auto-archive-period';
       period: SavedPagesAutoArchivePeriod;
@@ -44,15 +42,7 @@ export type SavedPageCommand =
       targetGroupId: string | null;
       targetBeforeTabId?: string | null;
     }
-  | {
-      type: 'bok/rename-tab';
-      sessionId: string;
-      groupId: string;
-      tabId: string;
-      title: string;
-    }
   | { type: 'bok/remove-group'; sessionId: string; groupId: string }
-  | { type: 'bok/convert-group'; sessionId: string; groupId: string }
   | { type: 'bok/restore-group'; sessionId: string; groupId: string }
   | {
       type: 'bok/rename-group';
@@ -111,8 +101,6 @@ export interface OpenGroupResult {
   destination: OpenDestination;
   /** True when an already-open synced group was focused instead of duplicated. */
   reusedSyncedGroup?: boolean;
-  /** Present when opening as a Chrome group converted a normal Bok group first. */
-  convertedGroup?: ConvertGroupResult;
 }
 
 export interface OpenSessionResult {
@@ -132,7 +120,6 @@ export type SavedPageCommandResult =
   | OpenSessionResult
   | DeduplicateGroupResult
   | ConvertGroupResult
-  | ImportSessionsResult
   | null;
 
 export type SavedPageResponse =
@@ -149,9 +136,6 @@ export function isSavedPageCommand(value: unknown): value is SavedPageCommand {
   if (typeof value !== 'object' || value === null) return false;
 
   const command = value as Record<string, unknown>;
-  if (command.type === 'bok/import-sessions') {
-    return typeof command.json === 'string';
-  }
   if (command.type === 'bok/set-auto-archive-period') {
     return isSavedPagesAutoArchivePeriod(command.period);
   }
@@ -192,14 +176,7 @@ export function isSavedPageCommand(value: unknown): value is SavedPageCommand {
           command.targetBeforeTabId === null ||
           typeof command.targetBeforeTabId === 'string')
       );
-    case 'bok/rename-tab':
-      return (
-        hasGroupId(command) &&
-        typeof command.tabId === 'string' &&
-        typeof command.title === 'string'
-      );
     case 'bok/remove-group':
-    case 'bok/convert-group':
     case 'bok/restore-group':
     case 'bok/deduplicate-group':
       return hasGroupId(command);

@@ -9,7 +9,6 @@ import {
 } from './restore-tabs';
 import {
   setAutoArchivePeriod,
-  convertGroupToBrowserGroup,
   convertSessionToBrowserGroup,
   deduplicateGroup,
   getSavedGroup,
@@ -20,7 +19,6 @@ import {
   removeTab,
   renameGroup,
   renameSession,
-  renameTab,
   setGroupArchived,
   setGroupLocked,
   setGroupPinned,
@@ -31,7 +29,7 @@ import {
   setSessionTaskStatus,
   setTabTaskStatus,
 } from './store';
-import { getSessions, importSessionsJson, writeSessions } from './persistence';
+import { getSessions, writeSessions } from './persistence';
 import {
   bindOpenedTaskGroup,
   bindOpenedTaskGroups,
@@ -55,8 +53,6 @@ export async function executeSavedPageCommand(
   context: SavedPageOperationContext = {},
 ): Promise<SavedPageCommandResult> {
   switch (command.type) {
-    case 'bok/import-sessions':
-      return importSessionsJson(command.json);
     case 'bok/set-auto-archive-period': {
       await setAutoArchivePeriod(command.period);
       return null;
@@ -201,20 +197,10 @@ export async function executeSavedPageCommand(
       }
       return null;
     }
-    case 'bok/rename-tab':
-      await renameTab(
-        command.sessionId,
-        command.groupId,
-        command.tabId,
-        command.title,
-      );
-      return null;
     case 'bok/remove-group':
       await removeGroup(command.sessionId, command.groupId);
       await clearTaskGroupBinding(command.sessionId, command.groupId);
       return null;
-    case 'bok/convert-group':
-      return convertGroupToBrowserGroup(command.sessionId, command.groupId);
     case 'bok/rename-group': {
       const previousGroup = await getSavedGroup(command.sessionId, command.groupId);
       await renameGroup(command.sessionId, command.groupId, command.title);

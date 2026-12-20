@@ -1,6 +1,6 @@
-# WXT + React
+# Bok
 
-This template should help get you started developing with React in WXT.
+Bok is a desktop Google Chrome extension for saving, closing, organizing, and restoring tabs and Chrome tab groups, managing a long-term reading list, organizing the Chrome Bookmarks Bar, and running local or Cloudflare R2 backups.
 
 ## Source architecture
 
@@ -9,8 +9,10 @@ organized by feature in `libs/`:
 
 - `saved-pages/` owns saved sessions, tabs, groups, and their archive rules.
 - `tab-group-sync/` owns synchronization with live Chrome tab groups.
-- `bookmarks/` owns Chrome bookmark access and bookmark archives.
-- `backup/` owns the combined backup/import workflow.
+- `auto-tidy/` owns automatic saving and closing of idle tab units.
+- `reading-list/` owns the long-term article reading list and its persistence.
+- `bookmarks/` owns Chrome bookmark access, bookmark archives, AI-assisted organization, and the local Codex bridge.
+- `backup/` owns the local folder and Cloudflare R2 backup/import workflow.
 
 Every feature defines its core data in `model.ts`. Other files are named after
 the concrete behavior they implement and import each other directly; there are
@@ -67,12 +69,7 @@ versioned artifacts to `.output`:
 - `bok-<version>-chrome/`
 - `bok-chrome-<version>.zip`
 
-After validation, the same two artifacts are synchronized to
-`~/Library/Mobile Documents/com~apple~CloudDocs/Bok-development/releases`.
-Building the same version replaces that version in iCloud. Both `.output` and
-iCloud keep the highest three Chrome release versions and remove only older
-artifacts that match Bok's current or legacy release naming patterns. The iCloud
-`archive` directory and unrelated files are not changed.
-
-`pnpm zip` uses the same release workflow. Load the versioned iCloud directory in
-the regular Chrome profile; `.output` is for local build and verification work.
+Building the same version replaces that version in `.output`. `.output` keeps the
+highest three Chrome release versions and removes only older artifacts that match
+Bok's current or legacy release naming patterns. `pnpm zip` uses the same release
+workflow.

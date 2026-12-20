@@ -16,12 +16,10 @@
 
 ## Releases
 
-- Treat `.output/` artifacts as development builds and artifacts in the iCloud release directory as formal release builds. Their contents must be identical; the distinction is release status, not code or configuration.
-- A request to "build", "build the latest version", or create a development build means build only the local `.output/` artifacts. Do not access or synchronize the iCloud release directory for these requests, even when the user specifies a version number.
-- Start a formal release only when the user explicitly asks to "release" or "publish" Bok. Do not infer release authorization from a build request, version request, commit, merge, or completed verification.
-- Every formal release must build both the local `.output/` development artifacts and the matching iCloud formal-release artifacts from the same source, then verify that their unpacked extensions and ZIP packages are identical.
-- Formal releases must follow the repository's current release workflow and synchronize both the unpacked extension and ZIP package to the iCloud release directory through `scripts/sync-release.mjs`.
-- A release is not complete until the local and iCloud artifacts have been built, synchronized, and verified. If iCloud access is blocked by the execution sandbox or permissions, request the required access and retry; do not report the release as complete.
+- Formal release artifacts are built into `.output/` as versioned unpacked Chrome extensions (`bok-<version>-chrome/`) and ZIP packages (`bok-chrome-<version>.zip`) through `pnpm build` / `scripts/sync-release.mjs`, without synchronizing to iCloud.
+- A request to "build" or create a development build uses `pnpm verify` (non-release unpacked build in `.output/`).
+- Start a formal release (`pnpm build` / `pnpm zip`) only when the user explicitly asks to "release" or "publish" Bok. Do not infer release authorization from a build request, version request, commit, merge, or completed verification.
+- Every formal release must validate the manifest version, stable Chrome Web Store extension ID, and ZIP integrity, and keep only the highest three Chrome release versions in `.output/`.
 
 ## Parallel Feature Worktrees
 
@@ -37,5 +35,5 @@
 - After the merge is verified, keep the worktree for later reuse; the manager aligns its feature branch with `main` and marks it retained. Remove it with `pnpm worktree close <slug>` only when the user explicitly requests removal. When all ten slots are occupied and creation is requested, the manager may automatically remove only the least-recently-active manager-owned retained slot that is clean, merged, unlocked, non-prunable, and not the caller's current worktree. It must never remove an active, dirty, unmerged, locked, prunable, or current worktree, and it must fail without changes when no eligible slot exists. Never force-remove a worktree or force-delete its branch.
 - If a worktree directory was deleted outside the manager, inspect the exact cleanup with `pnpm worktree prune`. Run `pnpm worktree prune --apply` only after the user explicitly confirms that preview. Do not call `git worktree prune` directly or prune automatically. Inspect and confirm repair operations separately.
 - Across all worktrees, run at most two dependency installs, type checks, builds, test suites, or development browsers at once. Stop watchers and development browsers when they are no longer needed. Do not auto-start background development processes.
-- Ordinary worktree verification uses focused checks and `pnpm verify` as appropriate. Do not run `pnpm build` or `pnpm zip` unless the user requested a release because both synchronize release artifacts to iCloud.
+- Ordinary worktree verification uses focused checks and `pnpm verify` as appropriate. Do not run `pnpm build` or `pnpm zip` unless the user requested a release because both generate and prune versioned release artifacts in `.output/`.
 - Do not install the bookmark native host or use the live bookmark bridge from a feature worktree. Those commands share user-level Chrome configuration and runtime state and require a single explicit owner.

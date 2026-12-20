@@ -9,7 +9,6 @@ import {
   rename,
   rm,
 } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,16 +54,6 @@ const stagedUnpacked = join(stagingRoot, unpackedName);
 const stagedZip = join(stagingRoot, zipName);
 const localUnpacked = join(outputRoot, unpackedName);
 const localZip = join(outputRoot, zipName);
-const iCloudReleaseRoot = join(
-  homedir(),
-  'Library',
-  'Mobile Documents',
-  'com~apple~CloudDocs',
-  'Bok-development',
-  'releases',
-);
-const iCloudUnpacked = join(iCloudReleaseRoot, unpackedName);
-const iCloudZip = join(iCloudReleaseRoot, zipName);
 
 function extensionIdFromKey(key) {
   const hash = createHash('sha256')
@@ -240,28 +229,13 @@ await replaceReleasePair(
   localZipHash,
 );
 await rm(stagingRoot, { recursive: true, force: true });
-await replaceReleasePair(
-  localUnpacked,
-  localZip,
-  iCloudReleaseRoot,
-  localZipHash,
-);
 const localPrune = await pruneReleases(outputRoot);
-const iCloudPrune = await pruneReleases(iCloudReleaseRoot);
 
 console.log(`Local unpacked: ${localUnpacked}`);
 console.log(`Local ZIP: ${localZip}`);
-console.log(`iCloud unpacked: ${iCloudUnpacked}`);
-console.log(`iCloud ZIP: ${iCloudZip}`);
 console.log(`Kept local versions: ${localPrune.keptVersions.join(', ')}`);
-console.log(`Kept iCloud versions: ${iCloudPrune.keptVersions.join(', ')}`);
 if (localPrune.removedEntries.length > 0) {
   console.log(
     `Removed old local artifacts: ${localPrune.removedEntries.join(', ')}`,
-  );
-}
-if (iCloudPrune.removedEntries.length > 0) {
-  console.log(
-    `Removed old iCloud artifacts: ${iCloudPrune.removedEntries.join(', ')}`,
   );
 }

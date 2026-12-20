@@ -489,10 +489,25 @@ async function requireClaimedBackupDirectories(): Promise<ClaimedBackupDirectori
   };
 }
 
+async function isSameBackupDirectory(
+  left: BackupDirectoryHandle,
+  right: BackupDirectoryHandle,
+): Promise<boolean> {
+  if (left === right) return true;
+  if (typeof left.isSameEntry === 'function') {
+    return left.isSameEntry(right);
+  }
+  return left.name === right.name;
+}
+
 async function assertCurrentDeviceClaim(
   root: BackupDirectoryHandle,
   identity: BackupDeviceIdentity,
 ): Promise<void> {
+  const storedRoot = await getBackupDirectoryHandle();
+  if (!storedRoot || !(await isSameBackupDirectory(storedRoot, root))) {
+    throw new Error('备份文件夹已在操作期间改变，请重试');
+  }
   const current = await readStoredDeviceIdentity();
   if (
     current.deviceName !== identity.deviceName ||
@@ -775,8 +790,8 @@ interface BackupSnapshot {
   settingsContents: string;
   bookmarksContents: string;
   archiveContents: string;
-  deviceZip: Uint8Array;
-  sharedZip: Uint8Array;
+  getDeviceZip: () => Promise<Uint8Array>;
+  getSharedZip: () => Promise<Uint8Array>;
 }
 
 // Both destinations consume this one snapshot; backup scope lives here only.
@@ -804,20 +819,29 @@ async function createBackupSnapshot(timestamp: number): Promise<BackupSnapshot> 
   const archiveStore = await readBookmarkArchiveStore();
   const archiveContents = exportBookmarkArchiveJson(archiveStore, timestamp);
 
-
-  const [deviceZip, sharedZip] = await Promise.all([
-    createWeeklyBackupZip({
+  let deviceZipPromise: Promise<Uint8Array> | undefined;
+  let sharedZipPromise: Promise<Uint8Array> | undefined;
+  const getDeviceZip = () =>
+    (deviceZipPromise ??= createWeeklyBackupZip({
       [SAVED_PAGES_BACKUP_FILE_NAME]: savedPagesContents,
       [SETTINGS_BACKUP_FILE_NAME]: settingsContents,
-    }),
-    createWeeklyBackupZip({
+    }));
+  const getSharedZip = () =>
+    (sharedZipPromise ??= createWeeklyBackupZip({
       [BOOKMARKS_BACKUP_FILE_NAME]: bookmarksContents,
       [READING_LIST_BACKUP_FILE_NAME]: readingListContents,
       [BOOKMARK_ARCHIVE_BACKUP_FILE_NAME]: archiveContents,
-    }),
-  ]);
-  return { savedPagesContents, readingListContents, settingsContents,
-    bookmarksContents, archiveContents, deviceZip, sharedZip };
+    }));
+
+  return {
+    savedPagesContents,
+    readingListContents,
+    settingsContents,
+    bookmarksContents,
+    archiveContents,
+    getDeviceZip,
+    getSharedZip,
+  };
 }
 
 async function performLocalBackup(
@@ -842,8 +866,16 @@ async function performLocalBackup(
       directories.deviceName,
       SETTINGS_BACKUP_FILE_NAME,
     );
+    const deviceHistoryPath = relativeDevicePath(
+      directories.deviceName,
+      `${HISTORY_DIRECTORY_NAME}/`,
+    );
+    const sharedHistoryPath = relativeSharedPath(`${HISTORY_DIRECTORY_NAME}/`);
+    const deviceWeeklyGenerationPrefix = `${deviceHistoryPath}${DEVICE_WEEKLY_BACKUP_PREFIX}${directories.deviceName}-${directories.generation}-`;
+    const sharedWeeklyGenerationPrefix = `${sharedHistoryPath}${SHARED_WEEKLY_BACKUP_PREFIX}${directories.deviceName}-${directories.generation}-`;
     if (
       !force &&
+      state.directoryName === directories.root.name &&
       state.deviceName === directories.deviceName &&
       state.lastError === null &&
       state.lastSuccessfulBackupDay === today &&
@@ -853,13 +885,22 @@ async function performLocalBackup(
       state.lastSettingsBackupFileName === settingsPath &&
       state.lastArchiveBackupFileName === archivePath &&
       state.lastSuccessfulWeeklyBackupWeek === currentWeek &&
-      state.lastSuccessfulSharedWeeklyBackupWeek === currentWeek
+      state.lastSuccessfulSharedWeeklyBackupWeek === currentWeek &&
+      state.lastWeeklyBackupFileName?.startsWith(deviceWeeklyGenerationPrefix) &&
+      state.lastSharedWeeklyBackupFileName?.startsWith(sharedWeeklyGenerationPrefix)
     ) {
       return { status: 'already-backed-up', state };
     }
 
-    const { savedPagesContents, readingListContents, settingsContents,
-      bookmarksContents, archiveContents, deviceZip, sharedZip } = await snapshot();
+    const {
+      savedPagesContents,
+      readingListContents,
+      settingsContents,
+      bookmarksContents,
+      archiveContents,
+      getDeviceZip,
+      getSharedZip,
+    } = await snapshot();
 
     await assertCurrentDeviceClaim(directories.root, directories);
     await writeVerifiedBackupFile(
@@ -891,22 +932,19 @@ async function performLocalBackup(
       archiveContents,
     );
 
-    const deviceHistoryPath = relativeDevicePath(
-      directories.deviceName,
-      `${HISTORY_DIRECTORY_NAME}/`,
-    );
-    const sharedHistoryPath = relativeSharedPath(`${HISTORY_DIRECTORY_NAME}/`);
     const readingListBackupPathMatches =
       state.lastReadingListBackupFileName === readingListPath;
     const deviceWeeklyBackupDue =
+      state.directoryName !== directories.root.name ||
       state.deviceName !== directories.deviceName ||
       state.lastSuccessfulWeeklyBackupWeek !== currentWeek ||
-      !state.lastWeeklyBackupFileName?.startsWith(deviceHistoryPath);
+      !state.lastWeeklyBackupFileName?.startsWith(deviceWeeklyGenerationPrefix);
     const sharedWeeklyBackupDue =
+      state.directoryName !== directories.root.name ||
       state.deviceName !== directories.deviceName ||
       !readingListBackupPathMatches ||
       state.lastSuccessfulSharedWeeklyBackupWeek !== currentWeek ||
-      !state.lastSharedWeeklyBackupFileName?.startsWith(sharedHistoryPath);
+      !state.lastSharedWeeklyBackupFileName?.startsWith(sharedWeeklyGenerationPrefix);
     const deviceWeeklyBackupFileName = deviceWeeklyBackupDue
       ? weeklyFileName(
           DEVICE_WEEKLY_BACKUP_PREFIX,
@@ -922,6 +960,7 @@ async function performLocalBackup(
         )
       : state.lastSharedWeeklyBackupFileName!.slice(sharedHistoryPath.length);
     if (deviceWeeklyBackupDue) {
+      const deviceZip = await getDeviceZip();
       const history = await getDirectory(
         directories.device,
         HISTORY_DIRECTORY_NAME,
@@ -939,6 +978,7 @@ async function performLocalBackup(
       );
     }
     if (sharedWeeklyBackupDue) {
+      const sharedZip = await getSharedZip();
       const history = await getDirectory(
         directories.shared,
         HISTORY_DIRECTORY_NAME,
@@ -1081,9 +1121,13 @@ async function performR2Backup(
     const deviceHistory = relativeDevicePath(identity.deviceName, `${HISTORY_DIRECTORY_NAME}/`);
     const sharedHistory = relativeSharedPath(`${HISTORY_DIRECTORY_NAME}/`);
     if (weeklyDue) {
+      const [deviceZip, sharedZip] = await Promise.all([
+        data.getDeviceZip(),
+        data.getSharedZip(),
+      ]);
       files.push(
-        [deviceHistory + weeklyFileName(DEVICE_WEEKLY_BACKUP_PREFIX, claimed, today), data.deviceZip],
-        [sharedHistory + weeklyFileName(SHARED_WEEKLY_BACKUP_PREFIX, claimed, today), data.sharedZip],
+        [deviceHistory + weeklyFileName(DEVICE_WEEKLY_BACKUP_PREFIX, claimed, today), deviceZip],
+        [sharedHistory + weeklyFileName(SHARED_WEEKLY_BACKUP_PREFIX, claimed, today), sharedZip],
       );
     }
     for (const [path, bytes] of files) {
@@ -1212,25 +1256,29 @@ export async function saveBackupDeviceName(
   name: string,
 ): Promise<BookmarkBackupState> {
   const deviceName = validateBackupDeviceName(name);
-  const current = await readStoredDeviceIdentity();
-  const state = await getBookmarkBackupState();
-  const identity = {
-    deviceName,
-    claimId:
-      deviceName === current.deviceName && current.claimId
-        ? current.claimId
-        : crypto.randomUUID(),
-  };
-  const directory = await getBackupDirectoryHandle();
-  if (directory) {
-    if ((await directory.queryPermission({ mode: 'readwrite' })) === 'granted') {
-      await claimDeviceDirectory(directory, identity);
-    }
-  }
-  return storeDeviceIdentity(
-    identity,
-    state,
-    deviceName !== current.deviceName || !current.claimId,
+  return navigator.locks.request('bok-backup-files', () =>
+    navigator.locks.request('bok-backup-device-identity', async () => {
+      const current = await readStoredDeviceIdentity();
+      const state = await getBookmarkBackupState();
+      const identity = {
+        deviceName,
+        claimId:
+          deviceName === current.deviceName && current.claimId
+            ? current.claimId
+            : crypto.randomUUID(),
+      };
+      const directory = await getBackupDirectoryHandle();
+      if (directory) {
+        if ((await directory.queryPermission({ mode: 'readwrite' })) === 'granted') {
+          await claimDeviceDirectory(directory, identity);
+        }
+      }
+      return storeDeviceIdentity(
+        identity,
+        state,
+        deviceName !== current.deviceName || !current.claimId,
+      );
+    }),
   );
 }
 
@@ -1238,10 +1286,14 @@ export async function takeOverBackupDeviceName(
   name: string,
 ): Promise<BookmarkBackupState> {
   const deviceName = validateBackupDeviceName(name);
-  const directory = await requireWritableBackupDirectory();
-  const identity = { deviceName, claimId: crypto.randomUUID() };
-  await claimDeviceDirectory(directory, identity, true);
-  return storeDeviceIdentity(identity, await getBookmarkBackupState());
+  return navigator.locks.request('bok-backup-files', () =>
+    navigator.locks.request('bok-backup-device-identity', async () => {
+      const directory = await requireWritableBackupDirectory();
+      const identity = { deviceName, claimId: crypto.randomUUID() };
+      await claimDeviceDirectory(directory, identity, true);
+      return storeDeviceIdentity(identity, await getBookmarkBackupState());
+    }),
+  );
 }
 
 export async function getBookmarkBackupDirectoryPermission(): Promise<
@@ -1270,17 +1322,20 @@ export async function chooseBookmarkBackupDirectory(): Promise<BookmarkBackupSta
     mode: 'readwrite',
     ...(previousDirectory ? { startIn: previousDirectory } : {}),
   })) as BackupDirectoryHandle;
-  await storeBackupDirectoryHandle(selected);
 
-  const state = await getBookmarkBackupState();
-  const nextState: BookmarkBackupState = {
-    ...EMPTY_BACKUP_STATE,
-    deviceName: state.deviceName,
-    directoryName: selected.name,
-    lastError: null,
-  };
-  await writeBackupState(nextState);
-  return nextState;
+  return navigator.locks.request('bok-backup-files', async () => {
+    await storeBackupDirectoryHandle(selected);
+
+    const state = await getBookmarkBackupState();
+    const nextState: BookmarkBackupState = {
+      ...EMPTY_BACKUP_STATE,
+      deviceName: state.deviceName,
+      directoryName: selected.name,
+      lastError: null,
+    };
+    await writeBackupState(nextState);
+    return nextState;
+  });
 }
 
 export function runBookmarkBackup(force = false): Promise<BookmarkBackupResult> {

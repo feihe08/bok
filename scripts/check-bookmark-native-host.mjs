@@ -88,6 +88,39 @@ try {
   const response = { id: request.id, ok: true, result: { connected: true } };
   host.stdin.write(frame(response));
   assert.deepEqual(await responsePromise, response);
+
+  // P1 #9: a second host that fails startup because socketPath is already live must not unlink the winner's socket.
+  const challenger = spawn(
+    process.execPath,
+    [hostPath, 'chrome-extension://ameahlgnnpiangoecbhfdpmapjndcnee/'],
+    {
+      env: { ...process.env, BOK_BOOKMARK_SOCKET_PATH: socketPath },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  const challengerExit = await new Promise((resolve) =>
+    challenger.once('exit', (code) => resolve(code)),
+  );
+  assert.notEqual(challengerExit, 0);
+  const afterChallenger = { id: 'after-challenger', type: 'bok/bookmarks/ping' };
+  const afterChallengerPromise = sendLocalRequest(afterChallenger);
+  assert.deepEqual(await readNativeMessage(host.stdout), afterChallenger);
+  host.stdin.write(frame({ id: afterChallenger.id, ok: true, result: { pong: true } }));
+  assert.deepEqual(await afterChallengerPromise, {
+    id: afterChallenger.id,
+    ok: true,
+    result: { pong: true },
+  });
+
+  // P1 #9: closing stdin must terminate pending clients cleanly and allow a replacement host to bind safely.
+  const pendingRequest = { id: 'pending-on-eof', type: 'bok/bookmarks/ping' };
+  const pendingResponsePromise = sendLocalRequest(pendingRequest);
+  assert.deepEqual(await readNativeMessage(host.stdout), pendingRequest);
+  const host1Exited = new Promise((resolve) => host.once('exit', resolve));
+  host.stdin.end();
+  const pendingResponse = await pendingResponsePromise;
+  assert.equal(pendingResponse.ok, false);
+  await host1Exited;
 } finally {
   host.kill('SIGTERM');
 }

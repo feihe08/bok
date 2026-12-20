@@ -1,16 +1,12 @@
 import { browser } from 'wxt/browser';
 
-export type OptionalOriginOwner = 'bookmark-ai' | 'cloudflare-backup' | 'r2-backup';
+export type OptionalOriginOwner = 'bookmark-ai' | 'r2-backup';
 
 const ORIGIN_SETTINGS = {
   'r2-backup': { key: 'r2BackupSettings', urlField: 'endpoint' },
   'bookmark-ai': {
     key: 'bookmarkOrganizerAiSettings',
     urlField: 'endpoint',
-  },
-  'cloudflare-backup': {
-    key: 'cloudflareBackupSettings',
-    urlField: 'workerUrl',
   },
 } as const;
 

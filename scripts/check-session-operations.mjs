@@ -38,19 +38,24 @@ const {
   setSessionPinned,
   setSessionTaskStatus,
   setTabTaskStatus,
+  syncTaskGroupSnapshot,
 } = await import('../libs/saved-pages/store.ts');
 const {
   bindOpenedTaskGroups,
   clearTaskGroupBindingsForSession,
   getActiveTaskGroupBindings,
+  ignoreTaskTab,
   reconcileTaskGroup,
+  reconcileTaskTab,
 } = await import('../libs/tab-group-sync/sync.ts');
 const {
   openSavedSession,
   rollbackOpenedSavedSession,
 } = await import('../libs/saved-pages/restore-tabs.ts');
 const {
+  openOrFocusSavedPage,
   saveAndCloseTabGroup,
+  saveAndCloseTabs,
   saveAndCloseTabToGroup,
 } = await import('../libs/saved-pages/save-tabs.ts');
 const { executeSavedPageCommand } = await import('../libs/saved-pages/operations.ts');
@@ -1962,5 +1967,230 @@ assert.equal(
   Object.values(remainingBindings).some((item) => item.sessionId === 'remove-me'),
   true,
 );
+
+// P1 #1: ignored tabs inside an active synced group must still be saved when closing all tabs.
+{
+  const savedPageUrl = 'chrome-extension://bok/saved.html';
+  const originalRuntimeGetUrl = fakeBrowser.runtime.getURL;
+  const originalTabsQuery = fakeBrowser.tabs.query;
+  const originalTabsRemove = fakeBrowser.tabs.remove;
+  const originalTabsCreate = fakeBrowser.tabs.create;
+  const originalTabsUpdate = fakeBrowser.tabs.update;
+  const originalWindowsUpdate = fakeBrowser.windows.update;
+  const originalTabGroupsQuery = fakeBrowser.tabGroups.query;
+  const originalTabGroupsGet = fakeBrowser.tabGroups.get;
+  try {
+    fakeBrowser.runtime.getURL = (path) => `chrome-extension://bok${path}`;
+    const closedIds = [];
+    const createdUrls = [];
+    const updatedTabIds = [];
+    let liveTabs = [
+      { id: 801, windowId: 12, index: 0, groupId: 88, url: 'https://mapped.example', title: 'Mapped' },
+      { id: 802, windowId: 12, index: 1, groupId: 88, url: 'https://ignored-live.example/new', title: 'Ignored Live' },
+      { id: 803, windowId: 12, index: 2, groupId: -1, url: 'chrome-extension://bok/reading-list.html', title: 'Reading List' },
+      { id: 804, windowId: 12, index: 3, groupId: -1, url: 'chrome-extension://bok/options.html#backup-settings', title: 'Options' },
+      { id: 805, windowId: 12, index: 4, groupId: -1, url: `${savedPageUrl}?sessionId=abc`, title: 'Saved' },
+      { id: 806, windowId: 12, index: 5, groupId: -1, url: 'chrome-extension://bok/tab-limit.html?windowId=12&count=30', title: 'Tab Limit' },
+    ];
+    fakeBrowser.tabs.query = async (query = {}) =>
+      liveTabs.filter((candidate) => {
+        if (query.windowId != null && candidate.windowId !== query.windowId) return false;
+        if (query.groupId != null && candidate.groupId !== query.groupId) return false;
+        if (query.url != null && candidate.url !== query.url) return false;
+        return true;
+      });
+    fakeBrowser.tabs.remove = async (ids) => {
+      const list = Array.isArray(ids) ? ids : [ids];
+      closedIds.push(...list);
+      liveTabs = liveTabs.filter((candidate) => !list.includes(candidate.id));
+    };
+    fakeBrowser.tabs.create = async (details) => {
+      createdUrls.push(details.url);
+      return { id: 899, windowId: details.windowId ?? 12, groupId: -1, url: details.url };
+    };
+    fakeBrowser.tabs.update = async (id, details) => {
+      updatedTabIds.push({ id, details });
+      return { id };
+    };
+    fakeBrowser.windows.update = async () => ({});
+    fakeBrowser.tabGroups.query = async () => [{ id: 88, windowId: 12, title: 'Synced', color: 'blue' }];
+    fakeBrowser.tabGroups.get = async (id) => {
+      if (id === 88 && liveTabs.some((candidate) => candidate.groupId === 88)) {
+        return { id: 88, windowId: 12, title: 'Synced', color: 'blue' };
+      }
+      throw new Error('group missing');
+    };
+
+    await writeSessions([
+      session('p1-sync-session', [
+        { type: 'group', group: group('p1-sync-group', [tab('mapped-1', 'https://mapped.example')], { title: 'Synced' }) },
+      ]),
+    ]);
+    await fakeBrowser.storage.session.set({
+      'task-group-bindings': {
+        'p1-sync-session:p1-sync-group': {
+          sessionId: 'p1-sync-session',
+          savedGroupId: 'p1-sync-group',
+          browserGroupId: 88,
+          windowId: 12,
+          savedTabIdByBrowserTabId: { 801: 'mapped-1' },
+          ignoredBrowserTabIds: [802],
+        },
+      },
+    });
+
+    await saveAndCloseTabs(12);
+    const sessionsAfter = await getSessions();
+    const allSavedUrls = sessionsAfter.flatMap((entry) =>
+      entry.items.flatMap((item) =>
+        item.type === 'tab' ? [item.tab.url] : item.group.tabs.map((itemTab) => itemTab.url),
+      ),
+    );
+    assert.ok(allSavedUrls.includes('https://ignored-live.example/new'), 'ignored tab must be saved before closing');
+    assert.ok(!allSavedUrls.some((url) => url.startsWith('chrome-extension://bok/')), 'Bok internal pages must never be saved');
+    assert.deepEqual(closedIds.sort((a, b) => a - b), [801, 802], 'Bok internal pages must not be closed');
+    assert.equal(createdUrls.length, 0, 'openOrFocusSavedPage must reuse /saved.html?sessionId=...');
+    assert.equal(updatedTabIds.at(-1)?.id, 805);
+
+    // Also verify direct openOrFocusSavedPage reuses query-parameterized /saved.html tab.
+    await openOrFocusSavedPage(12);
+    assert.equal(createdUrls.length, 0);
+  } finally {
+    fakeBrowser.runtime.getURL = originalRuntimeGetUrl;
+    fakeBrowser.tabs.query = originalTabsQuery;
+    fakeBrowser.tabs.remove = originalTabsRemove;
+    fakeBrowser.tabs.create = originalTabsCreate;
+    fakeBrowser.tabs.update = originalTabsUpdate;
+    fakeBrowser.windows.update = originalWindowsUpdate;
+    fakeBrowser.tabGroups.query = originalTabGroupsQuery;
+    fakeBrowser.tabGroups.get = originalTabGroupsGet;
+  }
+}
+
+// P1 #4: closing the last mapped tab while an ignored tab keeps the Chrome group alive must prune the empty group.
+{
+  const originalTabsQuery = fakeBrowser.tabs.query;
+  const originalTabGroupsGet = fakeBrowser.tabGroups.get;
+  try {
+    await writeSessions([
+      session('ghost-session', [
+        { type: 'group', group: group('ghost-group', [tab('ghost-only')], { title: 'GhostTitle', locked: true }) },
+      ]),
+    ]);
+    await fakeBrowser.storage.session.set({
+      'task-group-bindings': {
+        'ghost-session:ghost-group': {
+          sessionId: 'ghost-session',
+          savedGroupId: 'ghost-group',
+          browserGroupId: 95,
+          windowId: 12,
+          savedTabIdByBrowserTabId: { 901: 'ghost-only' },
+          ignoredBrowserTabIds: [902],
+        },
+      },
+    });
+    fakeBrowser.tabGroups.get = async (id) => ({ id, windowId: 12, title: 'GhostTitle', color: 'grey' });
+    fakeBrowser.tabs.query = async ({ groupId }) =>
+      groupId === 95
+        ? [{ id: 902, windowId: 12, index: 0, groupId: 95, url: 'https://ignored.example', title: 'Ignored' }]
+        : [];
+    await reconcileTaskGroup(95);
+    assert.deepEqual(await getSessions(), [], 'empty ghost group and its emptied session must be pruned');
+    const ghostBindings = (await fakeBrowser.storage.session.get('task-group-bindings'))['task-group-bindings'];
+    assert.equal(ghostBindings['ghost-session:ghost-group'], undefined);
+  } finally {
+    fakeBrowser.tabs.query = originalTabsQuery;
+    fakeBrowser.tabGroups.get = originalTabGroupsGet;
+  }
+}
+
+// P1 #5: reconcileTaskTab must run sequentially and reconcileTaskGroup must prune departed ignoredBrowserTabIds.
+{
+  const originalTabsQuery = fakeBrowser.tabs.query;
+  const originalTabGroupsGet = fakeBrowser.tabGroups.get;
+  try {
+    await writeSessions([
+      session('seq-session', [
+        { type: 'group', group: group('seq-group-a', [tab('a1', 'https://a1.example')], { title: 'SeqA' }) },
+        { type: 'group', group: group('seq-group-b', [tab('b1', 'https://b1.example'), tab('b2', 'https://b2.example')], { title: 'SeqB' }) },
+      ]),
+    ]);
+    await fakeBrowser.storage.session.set({
+      'task-group-bindings': {
+        'seq-session:seq-group-a': {
+          sessionId: 'seq-session',
+          savedGroupId: 'seq-group-a',
+          browserGroupId: 96,
+          windowId: 12,
+          savedTabIdByBrowserTabId: { 910: 'a1' },
+          ignoredBrowserTabIds: [912],
+        },
+        'seq-session:seq-group-b': {
+          sessionId: 'seq-session',
+          savedGroupId: 'seq-group-b',
+          browserGroupId: 97,
+          windowId: 12,
+          savedTabIdByBrowserTabId: { 911: 'b1', 912: 'b2' },
+          ignoredBrowserTabIds: [],
+        },
+      },
+    });
+    fakeBrowser.tabGroups.get = async (id) =>
+      id === 96
+        ? { id: 96, windowId: 12, title: 'SeqA-Updated', color: 'blue' }
+        : { id: 97, windowId: 12, title: 'SeqB', color: 'green' };
+    fakeBrowser.tabs.query = async ({ groupId }) =>
+      groupId === 96
+        ? [{ id: 910, windowId: 12, index: 0, groupId: 96, url: 'https://a1.example', title: 'A1' }]
+        : [{ id: 911, windowId: 12, index: 0, groupId: 97, url: 'https://b1.example', title: 'B1' }];
+    await reconcileTaskTab(912);
+    const seqSession = await getSavedSession('seq-session');
+    assert.equal(seqSession.items[0].group.title, 'SeqA-Updated');
+    assert.deepEqual(seqSession.items[1].group.tabs.map((item) => item.id), ['b1']);
+    const seqBindings = (await fakeBrowser.storage.session.get('task-group-bindings'))['task-group-bindings'];
+    assert.deepEqual(seqBindings['seq-session:seq-group-a'].ignoredBrowserTabIds, []);
+  } finally {
+    fakeBrowser.tabs.query = originalTabsQuery;
+    fakeBrowser.tabGroups.get = originalTabGroupsGet;
+  }
+}
+
+// P1 #6: canCommit flipping false during writeSessions's internal storage read must abort the commit.
+{
+  await writeSessions([
+    session('cancel-session', [
+      { type: 'group', group: group('cancel-group', [tab('keep-1'), tab('keep-2')], { title: 'CancelMe' }) },
+    ]),
+  ]);
+  const originalLocalGet = fakeBrowser.storage.local.get;
+  let allowCommit = true;
+  let getCalls = 0;
+  fakeBrowser.storage.local.get = async (...args) => {
+    getCalls += 1;
+    const result = await originalLocalGet.apply(fakeBrowser.storage.local, args);
+    // Flip canCommit false during writeSessions's internal readStoredSessions() call.
+    if (getCalls >= 2) allowCommit = false;
+    return result;
+  };
+  try {
+    const syncResult = await syncTaskGroupSnapshot(
+      'cancel-session',
+      'cancel-group',
+      [{ browserTabId: 1, savedTabId: 'keep-1', url: 'https://keep-1.example', title: 'keep-1' }],
+      ['keep-1', 'keep-2'],
+      undefined,
+      () => allowCommit,
+    );
+    assert.equal(syncResult.active, false);
+  } finally {
+    fakeBrowser.storage.local.get = originalLocalGet;
+  }
+  const afterCancel = await getSavedSession('cancel-session');
+  assert.deepEqual(
+    afterCancel.items[0].group.tabs.map((item) => item.id),
+    ['keep-1', 'keep-2'],
+    'aborted commit must preserve all saved tabs',
+  );
+}
 
 console.log('session operations checks passed');

@@ -430,26 +430,6 @@ export async function moveTab(
   };
 }
 
-export async function renameTab(
-  sessionId: string,
-  groupId: string,
-  tabId: string,
-  title: string,
-): Promise<void> {
-  const normalizedTitle = title.trim();
-  if (!normalizedTitle) throw new Error('标签页标题不能为空');
-
-  const sessions = await getSessions();
-  const tab = requireAddressedTab(
-    requireSession(sessions, sessionId),
-    groupId,
-    tabId,
-  );
-  tab.title = normalizedTitle;
-  tab.updatedAt = Date.now();
-  await writeSessions(sessions);
-}
-
 /** Drop one group, dropping the session too if it becomes empty. */
 export async function removeGroup(sessionId: string, groupId: string): Promise<void> {
   const sessions = await getSessions();
@@ -529,17 +509,6 @@ export async function convertSessionToBrowserGroup(
   session.items = [{ type: 'group', group }];
   await writeSessions(sessions);
   return { groupTitle, renamed: groupTitle !== requestedTitle };
-}
-
-export async function convertGroupToBrowserGroup(
-  sessionId: string,
-  groupId: string,
-  _now = Date.now(),
-): Promise<ConvertGroupResult> {
-  const sessions = await getSessions();
-  const group = requireGroup(requireSession(sessions, sessionId), groupId);
-  const requestedTitle = getSavedGroupTitle(group);
-  return { groupTitle: requestedTitle, renamed: false };
 }
 
 export async function setGroupArchived(
@@ -774,7 +743,23 @@ export async function syncTaskGroupSnapshot(
     (tab) => !currentIds.has(tab.id) && !removedIds.has(tab.id),
   );
 
-  group.tabs = [...snapshotTabs, ...preservedTabs];
+  const nextTabs = [...snapshotTabs, ...preservedTabs];
+  if (nextTabs.length === 0) {
+    if (!session) {
+      return { active: false, savedTabIdByBrowserTabId: {} };
+    }
+    session.items = session.items.filter(
+      (item) => !(item.type === 'group' && item.group.id === group.id),
+    );
+    const nextSessions =
+      session.items.length > 0
+        ? sessions
+        : sessions.filter((candidate) => candidate.id !== sessionId);
+    await writeSessions(nextSessions, canCommit);
+    return { active: false, savedTabIdByBrowserTabId: {} };
+  }
+
+  group.tabs = nextTabs;
   group.grouped = true;
   if (metadata?.title !== undefined) {
     const requestedTitle =
@@ -786,7 +771,10 @@ export async function syncTaskGroupSnapshot(
     );
   }
   if (metadata?.color !== undefined) group.color = metadata.color;
-  await writeSessions(sessions);
+  const committed = await writeSessions(sessions, canCommit);
+  if (!committed) {
+    return { active: false, savedTabIdByBrowserTabId: {} };
+  }
 
   return {
     active: true,

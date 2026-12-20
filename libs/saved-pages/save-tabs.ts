@@ -21,6 +21,41 @@ type CapturableTab = Tab & { id: number; url: string };
 /** Chrome's sentinel for "tab does not belong to a group". */
 const TAB_GROUP_ID_NONE = -1;
 
+const BOK_PAGE_PATHS = [
+  '/saved.html',
+  '/reading-list.html',
+  '/bookmark-manager.html',
+  '/options.html',
+] as const;
+
+const BOK_INTERNAL_PAGE_PATHS = [
+  ...BOK_PAGE_PATHS,
+  '/tab-limit.html',
+] as const;
+
+function stripUrlQueryAndHash(url: string): string {
+  return url.split(/[?#]/, 1)[0] ?? '';
+}
+
+export function isSavedPageUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  return stripUrlQueryAndHash(url) === browser.runtime.getURL('/saved.html');
+}
+
+export function isBokPageUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const pageUrl = stripUrlQueryAndHash(url);
+  return BOK_PAGE_PATHS.some((path) => pageUrl === browser.runtime.getURL(path));
+}
+
+export function isBokInternalPageUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const pageUrl = stripUrlQueryAndHash(url);
+  return BOK_INTERNAL_PAGE_PATHS.some(
+    (path) => pageUrl === browser.runtime.getURL(path),
+  );
+}
+
 export interface SaveResult {
   savedTabs: number;
   savedGroups: number;
@@ -91,7 +126,9 @@ export async function openOrFocusSavedPage(
   options: { stayInPreferredWindow?: boolean } = {},
 ): Promise<void> {
   const savedPageUrl = browser.runtime.getURL('/saved.html');
-  const existing = await browser.tabs.query({ url: savedPageUrl });
+  const existing = (await browser.tabs.query({})).filter((tab) =>
+    isSavedPageUrl(tab.pendingUrl || tab.url),
+  );
   let targetWindowId = preferredWindowId;
   let reusable;
   if (options.stayInPreferredWindow) {
@@ -157,8 +194,8 @@ export async function openOrFocusSavedPage(
 /** Keep Bok available after Chrome starts without stealing focus when restored. */
 export async function ensureSavedPageOnBrowserStartup(): Promise<void> {
   const savedPageUrl = browser.runtime.getURL('/saved.html');
-  const existing = (await browser.tabs.query({})).filter(
-    (tab) => (tab.pendingUrl || tab.url)?.split(/[?#]/, 1)[0] === savedPageUrl,
+  const existing = (await browser.tabs.query({})).filter((tab) =>
+    isSavedPageUrl(tab.pendingUrl || tab.url),
   );
 
   if (existing.length === 0) {
@@ -185,13 +222,8 @@ async function saveAndCloseSelection(
   options: SaveSelectionOptions,
 ): Promise<SaveResult> {
   const savedPageUrl = browser.runtime.getURL('/saved.html');
-  const internalPageUrls = new Set([
-    savedPageUrl,
-    browser.runtime.getURL('/bookmark-manager.html'),
-    browser.runtime.getURL('/options.html'),
-  ]);
   const allCapturable = selectedTabs
-    .map((tab) => toCapturableTab(tab, internalPageUrls))
+    .map((tab) => toCapturableTab(tab))
     .filter((tab): tab is CapturableTab => tab != null);
   const preparedTaskGroups = await prepareTaskGroupsForSave(
     windowId,
@@ -300,12 +332,9 @@ async function expandSelectedTabIdsAfterRecovery(
   );
 }
 
-function toCapturableTab(
-  tab: Tab,
-  internalPageUrls: ReadonlySet<string>,
-): CapturableTab | null {
+function toCapturableTab(tab: Tab): CapturableTab | null {
   const url = tab.pendingUrl || tab.url;
-  if (tab.id == null || !url || internalPageUrls.has(url)) return null;
+  if (tab.id == null || !url || isBokInternalPageUrl(url)) return null;
   return { ...tab, id: tab.id, url };
 }
 
@@ -402,7 +431,9 @@ async function openSavedPageForSave(
   url: string,
   tabsToClose: Set<number>,
 ): Promise<void> {
-  const existing = await browser.tabs.query({ windowId, url });
+  const existing = (await browser.tabs.query({ windowId })).filter((tab) =>
+    isSavedPageUrl(tab.pendingUrl || tab.url),
+  );
   const reusable = existing.find(
     (tab) => tab.id != null && !tabsToClose.has(tab.id),
   );

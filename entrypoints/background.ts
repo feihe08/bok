@@ -40,6 +40,8 @@ import type {
 } from '../libs/backup/model';
 import {
   ensureSavedPageOnBrowserStartup,
+  isBokInternalPageUrl,
+  isBokPageUrl,
   openOrFocusSavedPage,
   saveAndCloseTab,
   saveAndCloseTabToGroup,
@@ -507,17 +509,6 @@ async function triggerDailyBookmarkBackup(): Promise<void> {
   }
 }
 
-function isBokPageUrl(url: string | undefined): boolean {
-  if (!url) return false;
-  const pageUrl = url.split(/[?#]/, 1)[0];
-  return new Set([
-    browser.runtime.getURL('/saved.html'),
-    browser.runtime.getURL('/reading-list.html'),
-    browser.runtime.getURL('/bookmark-manager.html'),
-    browser.runtime.getURL('/options.html'),
-  ]).has(pageUrl);
-}
-
 async function installContextMenus(): Promise<void> {
   const [[activeTab], groupTargets] = await Promise.all([
     browser.tabs.query({ active: true, lastFocusedWindow: true }),
@@ -712,7 +703,7 @@ async function showTabLimitReminder(windowId: number): Promise<void> {
   const openedUngroupedTab = ungroupedTabs.some((tab) =>
     tab.id != null &&
     createdTabIds.has(tab.id) &&
-    !isBokPageUrl(tab.pendingUrl || tab.url));
+    !isBokInternalPageUrl(tab.pendingUrl || tab.url));
   if (!openedUngroupedTab || ungroupedTabs.length < TAB_LIMIT_REMINDER_THRESHOLD) return;
 
   const url = new URL(browser.runtime.getURL('/tab-limit.html'));

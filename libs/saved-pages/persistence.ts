@@ -576,9 +576,16 @@ export async function importSessionsJson(json: string): Promise<ImportSessionsRe
   };
 }
 
-export async function writeSessions(sessions: SavedSession[]): Promise<void> {
+export async function writeSessions(
+  sessions: SavedSession[],
+  canCommit?: () => boolean,
+): Promise<boolean> {
   const current = await readStoredSessions();
+  if (canCommit && !canCommit()) {
+    return false;
+  }
   await writeEnvelope(
     createStoredEnvelope(current.store.revision + 1, sessions),
   );
+  return true;
 }

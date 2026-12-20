@@ -648,4 +648,196 @@ assert.equal(afterLocalTakeover.local.status, 'success');
 assert.equal(afterLocalTakeover.r2.status, 'success');
 assert.equal(new TextDecoder().decode(objects.get('devices/r2-independent/device.json')), r2ClaimBeforeLocalTakeover);
 
+// Cleanup #1: non-weekly forced backups must not invoke DEFLATE ZIP generation.
+{
+  const originalGenerateAsync = JSZip.prototype.generateAsync;
+  let zipCalls = 0;
+  JSZip.prototype.generateAsync = function (...args) {
+    zipCalls += 1;
+    return originalGenerateAsync.apply(this, args);
+  };
+  try {
+    const repeatForced = await backup.runBookmarkBackup(true);
+    assert.equal(repeatForced.status, 'success');
+    assert.equal(zipCalls, 0, 'already-archived week forced backup must not generate unused weekly ZIPs');
+  } finally {
+    JSZip.prototype.generateAsync = originalGenerateAsync;
+  }
+}
+
+// P1 #7: switching local backup directory while a backup is in flight must serialize behind Web Lock
+// so Directory A's completion never overwrites Directory B's reset state.
+{
+  await fakeBrowser.storage.local.remove(r2.R2_BACKUP_SETTINGS_KEY);
+  const slowDirA = new MemoryDirectory('slow-dir-a');
+  const dirB = new MemoryDirectory('dir-b');
+  globalThis.window.showDirectoryPicker = async () => slowDirA;
+  await backup.chooseBookmarkBackupDirectory();
+  assert.equal((await backup.runBookmarkBackup(true)).status, 'success');
+
+  // Gate the next write inside slowDirA so chooseBookmarkBackupDirectory races it.
+  let releaseWrite;
+  const writeStarted = new Promise((resolve) => {
+    const targetFile = fileAt(slowDirA, 'devices/r2-independent/bok-saved-pages.json');
+    const originalCreateWritable = targetFile.createWritable.bind(targetFile);
+    targetFile.createWritable = async () => {
+      const writable = await originalCreateWritable();
+      const originalClose = writable.close.bind(writable);
+      writable.close = async () => {
+        resolve();
+        await new Promise((done) => {
+          releaseWrite = done;
+        });
+        await originalClose();
+      };
+      return writable;
+    };
+  });
+
+  const inFlightBackup = backup.runBookmarkBackup(true);
+  await writeStarted;
+  globalThis.window.showDirectoryPicker = async () => dirB;
+  const switchPromise = backup.chooseBookmarkBackupDirectory();
+  releaseWrite();
+  await Promise.all([inFlightBackup, switchPromise]);
+
+  const stateAfterSwitch = await backup.getBookmarkBackupState();
+  assert.equal(stateAfterSwitch.directoryName, 'dir-b');
+  assert.equal(stateAfterSwitch.lastSuccessfulBackupDay, null);
+  assert.equal(stateAfterSwitch.lastSuccessfulWeeklyBackupWeek, null);
+
+  const dirBResult = await backup.runBookmarkBackup(false);
+  assert.equal(dirBResult.status, 'success');
+  assert.ok(fileAt(dirB, dirBResult.state.lastWeeklyBackupFileName));
+  assert.ok(fileAt(dirB, dirBResult.state.lastSharedWeeklyBackupFileName));
+
+  globalThis.window.showDirectoryPicker = async () => root;
+  await backup.chooseBookmarkBackupDirectory();
+}
+
+// P1 #2 & P1 #8: restoreArchivedBookmarkFolder must serialize against reconcileBookmarkArchiveStore
+// and clean up partially created roots via removeTree when a child node creation throws.
+{
+  const archiveMod = await import('../libs/bookmarks/archive.ts');
+  const archiveStorage = await import('../libs/bookmarks/archive-storage.ts');
+  const originalBookmarksGet = fakeBrowser.bookmarks.get;
+  const originalBookmarksGetChildren = fakeBrowser.bookmarks.getChildren;
+  const originalBookmarksGetSubTree = fakeBrowser.bookmarks.getSubTree;
+  const originalBookmarksCreate = fakeBrowser.bookmarks.create;
+  const originalBookmarksRemoveTree = fakeBrowser.bookmarks.removeTree;
+  try {
+    const nodes = new Map([
+      ['1', { id: '1', title: 'Bookmarks Bar', children: [] }],
+    ]);
+    let nextId = 500;
+    const removedRoots = [];
+    let failOnSecondChild = true;
+    let createCount = 0;
+
+    fakeBrowser.bookmarks.get = async (id) => (nodes.has(id) ? [nodes.get(id)] : []);
+    fakeBrowser.bookmarks.getChildren = async (id) => nodes.get(id)?.children ?? [];
+    fakeBrowser.bookmarks.getSubTree = async (id) => {
+      if (!nodes.has(id)) throw new Error('missing');
+      return [nodes.get(id)];
+    };
+    fakeBrowser.bookmarks.create = async (details) => {
+      createCount += 1;
+      if (failOnSecondChild && createCount === 3) {
+        throw new Error('child creation failed');
+      }
+      const created = {
+        id: String(nextId++),
+        parentId: details.parentId,
+        title: details.title,
+        ...(details.url ? { url: details.url } : { children: [] }),
+      };
+      nodes.set(created.id, created);
+      nodes.get(details.parentId)?.children?.push(created);
+      return created;
+    };
+    fakeBrowser.bookmarks.removeTree = async (id) => {
+      removedRoots.push(id);
+      nodes.delete(id);
+    };
+
+    const rootFolder = {
+      kind: 'folder',
+      title: 'ArchiveRoot',
+      children: [
+        { kind: 'bookmark', title: 'First', url: 'https://first.example' },
+        { kind: 'bookmark', title: 'Second', url: 'https://second.example' },
+      ],
+    };
+    const record = {
+      id: 'archive-p1-test',
+      archivedAt: 1000,
+      status: 'archived',
+      source: { folderId: '99', parentId: '1', parentPath: [], index: 0 },
+      root: rootFolder,
+      fingerprint: archiveMod.fingerprintArchivedFolder(rootFolder),
+      counts: { folders: 0, bookmarks: 2 },
+    };
+    await archiveStorage.writeBookmarkArchiveStore({
+      schemaVersion: 1,
+      revision: 1,
+      archives: [record],
+    });
+    // Ensure root is writable and claimed.
+    await backup.runBookmarkBackup(true);
+
+    // P1 #8: child creation failure must still call removeTree on the created root and revert status to 'archived'.
+    await assert.rejects(
+      () => archiveMod.restoreArchivedBookmarkFolder('archive-p1-test', '1'),
+      /child creation failed/,
+    );
+    assert.equal(removedRoots.length, 1, 'mid-tree restore failure must remove the partially created root');
+    const afterMidFailure = await archiveStorage.readBookmarkArchiveStore();
+    assert.equal(afterMidFailure.archives.length, 1);
+    assert.equal(afterMidFailure.archives[0].status, 'archived');
+
+    // P1 #2: concurrent reconcileBookmarkArchiveStore while restore fails after create must not delete the record.
+    failOnSecondChild = false;
+    createCount = 0;
+    removedRoots.length = 0;
+    const archiveBackupFile = fileAt(root, 'shared/bok-bookmark-archive.json');
+    const originalArchiveCreateWritable = archiveBackupFile.createWritable.bind(archiveBackupFile);
+    let archiveWrites = 0;
+    let concurrentReconcile;
+    archiveBackupFile.createWritable = async () => {
+      archiveWrites += 1;
+      const writeIndex = archiveWrites;
+      const writable = await originalArchiveCreateWritable();
+      const originalClose = writable.close.bind(writable);
+      writable.close = async () => {
+        if (writeIndex === 2) {
+          // Trigger reconcile while restore's pending-restore (with createdRootId) backup is failing.
+          concurrentReconcile = archiveMod.reconcileBookmarkArchiveStore();
+          throw new Error('simulated transient backup failure');
+        }
+        await originalClose();
+      };
+      return writable;
+    };
+    try {
+      await assert.rejects(
+        () => archiveMod.restoreArchivedBookmarkFolder('archive-p1-test', '1'),
+        /simulated transient backup failure/,
+      );
+      await concurrentReconcile;
+    } finally {
+      archiveBackupFile.createWritable = originalArchiveCreateWritable;
+    }
+    assert.equal(removedRoots.length, 1, 'failed restore must remove created root from Chrome');
+    const afterRace = await archiveStorage.readBookmarkArchiveStore();
+    assert.equal(afterRace.archives.length, 1, 'concurrent reconcile must not delete rolled-back archive record');
+    assert.equal(afterRace.archives[0].status, 'archived');
+  } finally {
+    fakeBrowser.bookmarks.get = originalBookmarksGet;
+    fakeBrowser.bookmarks.getChildren = originalBookmarksGetChildren;
+    fakeBrowser.bookmarks.getSubTree = originalBookmarksGetSubTree;
+    fakeBrowser.bookmarks.create = originalBookmarksCreate;
+    fakeBrowser.bookmarks.removeTree = originalBookmarksRemoveTree;
+  }
+}
+
 console.log('bookmark backup check passed');

@@ -654,6 +654,12 @@ export async function reconcileTaskGroup(browserGroupId: number): Promise<void> 
     } else if (binding.pendingBrowserTitle === browserTitle) {
       delete binding.pendingBrowserTitle;
     }
+    const currentBrowserTabIds = new Set(
+      browserTabs.flatMap((tab) => (tab.id == null ? [] : [tab.id])),
+    );
+    binding.ignoredBrowserTabIds = binding.ignoredBrowserTabIds.filter((id) =>
+      currentBrowserTabIds.has(id),
+    );
     binding.windowId = chromeGroup.windowId;
     binding.savedTabIdByBrowserTabId = result.savedTabIdByBrowserTabId;
     bindingsChanged = true;
@@ -673,7 +679,9 @@ export async function reconcileTaskTab(browserTabId: number): Promise<void> {
       )
       .map((binding) => binding.browserGroupId),
   );
-  await Promise.all([...groupIds].map(reconcileTaskGroup));
+  for (const groupId of groupIds) {
+    await reconcileTaskGroup(groupId);
+  }
 }
 
 /**
@@ -764,9 +772,12 @@ export async function prepareTaskGroupsForSave(
     try {
       const group = await browser.tabGroups.get(binding.browserGroupId);
       const tabs = await browser.tabs.query({ groupId: group.id });
+      const ignoredTabIds = new Set(binding.ignoredBrowserTabIds);
       if (!resaveWasBound || group.id !== resaveBrowserGroupId) {
         for (const tab of tabs) {
-          if (tab.id != null) excludedTabIds.add(tab.id);
+          if (tab.id != null && !ignoredTabIds.has(tab.id)) {
+            excludedTabIds.add(tab.id);
+          }
         }
       }
       bindingKeys.push(key);
@@ -795,6 +806,9 @@ export async function finishTaskGroupsSave(
           delete binding.savedTabIdByBrowserTabId[browserTabId];
         }
       }
+      binding.ignoredBrowserTabIds = binding.ignoredBrowserTabIds.filter(
+        (id) => !closedTabIds.has(id),
+      );
       changed = true;
     } catch {
       delete bindings[key];
